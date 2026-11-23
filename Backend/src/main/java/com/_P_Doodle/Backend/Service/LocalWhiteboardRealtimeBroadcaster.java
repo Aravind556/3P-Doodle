@@ -24,7 +24,7 @@ public class LocalWhiteboardRealtimeBroadcaster implements WhiteboardRealtimeBro
         String destination = "/topic/draw/" + event.getRoomCode();
         try {
             messagingTemplate.convertAndSend(destination, event);
-            log.info("Broadcast {} event for room {} (user={}, stroke={}) to {}",
+            log.debug("Broadcast {} event for room {} (user={}, stroke={}) to {}",
                     event.getEventType(), event.getRoomCode(), event.getUserId(), event.getStrokeId(), destination);
         } catch (Exception e) {
             log.error("Failed to broadcast {} event to {}", event.getEventType(), destination, e);

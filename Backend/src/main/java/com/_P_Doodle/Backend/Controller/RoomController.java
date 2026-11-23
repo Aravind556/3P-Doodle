@@ -2,18 +2,25 @@ package com._P_Doodle.Backend.Controller;
 
 import com._P_Doodle.Backend.Service.RoomService;
 import com._P_Doodle.Backend.Service.UserService;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
 
-import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.Locale;
 
+/**
+ * Saved rooms. Errors are not caught here: RoomService throws ApiException for expected cases
+ * and GlobalExceptionHandler turns everything into the standard JSON error body.
+ */
 @RestController
 @RequestMapping("/room")
-@CrossOrigin(origins = "*")
 public class RoomController {
 
     private final RoomService roomService;
@@ -24,62 +31,34 @@ public class RoomController {
         this.userService = userService;
     }
 
+    public record JoinRequest(String code) {}
+
+    @GetMapping("/list")
+    public RoomService.RoomList list(@AuthenticationPrincipal Jwt jwt) {
+        return roomService.listRooms(jwt.getSubject());
+    }
+
     @PostMapping("/create")
-    public ResponseEntity<?> createRoom(@AuthenticationPrincipal Jwt jwt) {
-        try {
-            // Ensure user exists before creating a room (synchronous)
-            userService.getOrCreateUser(jwt);
-            
-            String userId = jwt.getSubject();
-            Map<String, Object> response = roomService.createRoom(userId);
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+    public RoomService.RoomSummary create(@AuthenticationPrincipal Jwt jwt) {
+        userService.getOrCreateUser(jwt);
+        return roomService.createRoom(jwt.getSubject());
     }
 
     @PostMapping("/join")
-    public ResponseEntity<?> joinRoom(
-            @AuthenticationPrincipal Jwt jwt,
-            @RequestBody Map<String, String> request) {
-        try {
-            // Ensure user exists before joining a room (synchronous)
-            userService.getOrCreateUser(jwt);
-            
-            String userId = jwt.getSubject();
-            String roomCode = request.get("code");
-            
-            if (roomCode == null || roomCode.trim().isEmpty()) {
-                return ResponseEntity.badRequest().body(Map.of("error", "Room code is required"));
-            }
-            
-            Map<String, Object> response = roomService.joinRoom(userId, roomCode.toUpperCase());
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+    public RoomService.RoomSummary join(@AuthenticationPrincipal Jwt jwt, @RequestBody JoinRequest request) {
+        userService.getOrCreateUser(jwt);
+        String code = request == null || request.code() == null ? "" : request.code().trim().toUpperCase(Locale.ROOT);
+        return roomService.joinRoom(jwt.getSubject(), code);
     }
 
-    @GetMapping("/status")
-    public ResponseEntity<?> getRoomStatus(@AuthenticationPrincipal Jwt jwt) {
-        try {
-            // Don't create user on status check - just use JWT subject
-            String userId = jwt.getSubject();
-            Map<String, Object> response = roomService.getRoomStatus(userId);
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+    @GetMapping("/{code}")
+    public RoomService.RoomSummary get(@AuthenticationPrincipal Jwt jwt, @PathVariable String code) {
+        return roomService.getRoom(jwt.getSubject(), code.toUpperCase(Locale.ROOT));
     }
 
-    @PostMapping("/leave")
-    public ResponseEntity<?> leaveRoom(@AuthenticationPrincipal Jwt jwt) {
-        try {
-            String userId = jwt.getSubject();
-            roomService.leaveRoom(userId);
-            return ResponseEntity.ok(Map.of("message", "Left room successfully"));
-        } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-        }
+    @DeleteMapping("/{code}")
+    public ResponseEntity<Void> delete(@AuthenticationPrincipal Jwt jwt, @PathVariable String code) {
+        roomService.deleteRoom(jwt.getSubject(), code.toUpperCase(Locale.ROOT));
+        return ResponseEntity.noContent().build();
     }
 }

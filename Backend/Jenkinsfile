@@ -27,6 +27,8 @@ pipeline {
         DOCKER_NETWORK = '3p-doodle-net'
         REDIS_CONTAINER = '3p-doodle-redis'
         REDIS_VOLUME = '3p-doodle-redis-data'
+        RABBITMQ_CONTAINER = '3p-doodle-rabbitmq'
+        RABBITMQ_VOLUME = '3p-doodle-rabbitmq-data'
 
         ENV_CREDENTIAL = '3p-doodle-env'
         GHCR_CREDENTIAL = 'ghcr-credentials'
@@ -214,6 +216,47 @@ pipeline {
                                     redis:7-alpine \
                                     redis-server --appendonly yes
                             fi
+                        fi
+
+                        # RabbitMQ (async snapshot persistence) - only when the env
+                        # file sets RABBITMQ_ENABLED=true. The app containers must
+                        # then also have RABBITMQ_HOST=${RABBITMQ_CONTAINER}.
+                        env_value() {
+                            grep -E "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '"'
+                        }
+
+                        RABBIT_ON=$(env_value RABBITMQ_ENABLED | tr '[:upper:]' '[:lower:]')
+
+                        if [ "$RABBIT_ON" = "true" ] && \
+                           [ -z "$(docker ps -q --filter "name=^${RABBITMQ_CONTAINER}$")" ]; then
+
+                            RABBITMQ_DEFAULT_USER=$(env_value RABBITMQ_USER)
+                            RABBITMQ_DEFAULT_PASS=$(env_value RABBITMQ_PASSWORD)
+
+                            # The built-in guest user only accepts localhost
+                            # connections, so other containers cannot use it.
+                            if [ -z "$RABBITMQ_DEFAULT_USER" ] || [ -z "$RABBITMQ_DEFAULT_PASS" ] || \
+                               [ "$RABBITMQ_DEFAULT_USER" = "guest" ]; then
+                                echo "RABBITMQ_ENABLED=true needs RABBITMQ_USER (not guest) and RABBITMQ_PASSWORD in the env file."
+                                exit 1
+                            fi
+                            export RABBITMQ_DEFAULT_USER RABBITMQ_DEFAULT_PASS
+
+                            docker rm -f ${RABBITMQ_CONTAINER} 2>/dev/null || true
+
+                            # Fixed --hostname: RabbitMQ keys its data directory by
+                            # node name, so the volume survives container recreation.
+                            # Credentials are passed by name (-e VAR) to keep them off
+                            # the command line. They apply only on the volume's first boot.
+                            docker run -d \
+                                --name ${RABBITMQ_CONTAINER} \
+                                --hostname ${RABBITMQ_CONTAINER} \
+                                --restart unless-stopped \
+                                --network ${DOCKER_NETWORK} \
+                                -v ${RABBITMQ_VOLUME}:/var/lib/rabbitmq \
+                                -e RABBITMQ_DEFAULT_USER \
+                                -e RABBITMQ_DEFAULT_PASS \
+                                rabbitmq:3.13-alpine
                         fi
                     '''
                 }

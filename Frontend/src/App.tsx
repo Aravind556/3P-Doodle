@@ -1,6 +1,7 @@
 import { Suspense, lazy } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { ToastProvider } from './components/Toast';
 import { Loading } from './components/Loading';
 
 // Lazy load pages for better initial load performance
@@ -18,6 +19,7 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
 
 function App() {
   return (
+    <ToastProvider>
     <AuthProvider>
       <Router>
         <Suspense fallback={<Loading />}>
@@ -51,6 +53,7 @@ function App() {
         </Suspense>
       </Router>
     </AuthProvider>
+    </ToastProvider>
   );
 }
 

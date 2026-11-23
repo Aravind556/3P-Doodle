@@ -43,3 +43,9 @@ build/
 
 # Temp
 Assets_temp/
+
+# Local investigation notes
+docs/findings.md
+
+# Load tests (local only)
+loadtest/

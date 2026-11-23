@@ -304,3 +304,5 @@
         grid-template-columns: 1fr;
     }
 }
+.menu-item.menu-danger { color: #c0392b; font-weight: 700; }
+.menu-item.menu-confirm { cursor: default; font-size: 0.85em; opacity: 0.8; }

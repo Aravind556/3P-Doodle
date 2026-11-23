@@ -1,5 +1,17 @@
 export type DrawEventType = 'START' | 'MOVE' | 'END' | 'CLEAR' | 'UNDO' | 'SNAPSHOT';
-export type Tool = 'pen' | 'eraser';
+
+/** Tools that produce strokes sent to the server (stored as the stroke's `tool` string). */
+export type DrawTool = 'pen' | 'eraser' | 'rectangle' | 'diamond' | 'ellipse' | 'arrow' | 'line';
+/** Tools shown in the toolbar; `hand` only moves the view and never sends events. */
+export type UiTool = DrawTool | 'hand';
+/** Kept for existing imports. */
+export type Tool = DrawTool;
+
+export const SHAPE_TOOLS: ReadonlySet<DrawTool> = new Set(['rectangle', 'diamond', 'ellipse', 'arrow', 'line']);
+
+export function isShapeTool(tool: string): boolean {
+    return SHAPE_TOOLS.has(tool as DrawTool);
+}
 
 export interface Point {
     x: number;
@@ -12,7 +24,7 @@ export interface StrokeSnapshot {
     points: Point[];
     color: string;
     thickness: number;
-    tool: Tool;
+    tool: DrawTool;
 }
 
 export interface DrawEvent {
@@ -25,7 +37,7 @@ export interface DrawEvent {
     points?: Point[];
     color?: string;
     thickness?: number;
-    tool?: Tool;
+    tool?: DrawTool;
     strokes?: StrokeSnapshot[];
     version?: number;
 }
@@ -35,3 +47,6 @@ export interface WhiteboardStateResponse {
     version: number;
     strokes: StrokeSnapshot[];
 }
+
+/** Server cap on points per event (WhiteboardStateService.MAX_POINTS_PER_EVENT). */
+export const MAX_POINTS_PER_EVENT = 1000;

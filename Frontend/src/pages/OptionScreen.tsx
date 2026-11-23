@@ -1,10 +1,12 @@
 import { motion } from 'framer-motion';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useEffect, useMemo, useState } from 'react';
 import type { StompSubscription } from '@stomp/stompjs';
 import { useAuth } from '../context/AuthContext';
-import { createStompClient } from '../lib/realtime';
-import type { RoomStatusEvent, RoomStatusResponse } from '../lib/room';
+import { useToast } from '../components/Toast';
+import { ApiError, apiRequest, API_URL } from '../lib/api';
+import { createStompClient, parseStompError } from '../lib/realtime';
+import type { RoomStatusEvent, RoomSummary } from '../lib/room';
 import './OptionScreen.css';
 import './HomePage.css';
 import { Loading } from '../components/Loading';
@@ -12,14 +14,18 @@ import { Loading } from '../components/Loading';
 export function OptionScreen() {
     const navigate = useNavigate();
     const { logout, user, session } = useAuth();
+    const toast = useToast();
+    const [searchParams] = useSearchParams();
+    const requestedRoom = (searchParams.get('room') || '').toUpperCase();
 
     const [partnerName, setPartnerName] = useState<string>('');
+    const [partnerLeft, setPartnerLeft] = useState(false);
     const [roomCode, setRoomCode] = useState<string>('');
     const [menuOpen, setMenuOpen] = useState<boolean>(false);
+    const [confirmDelete, setConfirmDelete] = useState(false);
     const [showUserName, setShowUserName] = useState<boolean>(false);
     const [showPartnerName, setShowPartnerName] = useState<boolean>(false);
     const [imagesLoaded, setImagesLoaded] = useState(false);
-    const apiUrl = (import.meta.env.VITE_API_URL as string | undefined) || 'http://localhost:8080';
 
     const myName = useMemo(() => {
         const meta = (user?.user_metadata ?? {}) as Record<string, unknown>;
@@ -56,51 +62,62 @@ export function OptionScreen() {
     }, []);
 
     useEffect(() => {
-        const bootstrap = async () => {
-            if (!session) return;
-            try {
-                const res = await fetch(`${apiUrl}/room/status`, {
-                    headers: { Authorization: `Bearer ${session.access_token}` },
-                });
-                if (!res.ok) {
-                    if (res.status === 401) {
-                        await logout();
-                    }
+        if (!session) return;
+        if (!requestedRoom) {
+            navigate('/Home');
+            return;
+        }
+        const controller = new AbortController();
+        apiRequest<RoomSummary>(`/room/${requestedRoom}`, { token: session.access_token, signal: controller.signal })
+            .then((room) => {
+                if (room.status !== 'PAIRED') {
+                    navigate('/Home'); // still waiting for a partner: that view lives on the home page
                     return;
                 }
-
-                const data: RoomStatusResponse = await res.json();
-                if (data.status !== 'PAIRED' || !data.roomCode) {
+                setRoomCode(room.code);
+                setPartnerName(room.partner || 'Partner');
+                setPartnerLeft(room.partnerLeft);
+            })
+            .catch((e) => {
+                if (e instanceof DOMException && e.name === 'AbortError') return;
+                toast.showError(e);
+                if (e instanceof ApiError && e.status === 401) {
+                    logout();
+                } else if (e instanceof ApiError && e.status === 404) {
                     navigate('/Home');
-                    return;
                 }
-                setRoomCode(data.roomCode);
-                setPartnerName(data.partner || 'Partner');
-            } catch {
-                // ignore
-            }
-        };
-
-        bootstrap();
-    }, [session, apiUrl, logout, navigate]);
+            });
+        return () => controller.abort();
+    }, [session, requestedRoom, logout, navigate, toast]);
 
     useEffect(() => {
         if (!session || !roomCode) return;
 
-        const client = createStompClient(apiUrl, session.access_token, 'RoomStatus');
+        const client = createStompClient(API_URL, session.access_token, 'RoomStatus', roomCode);
         let subscription: StompSubscription | null = null;
 
         client.onConnect = () => {
             subscription = client.subscribe(`/topic/room/${roomCode}`, (message) => {
                 const event: RoomStatusEvent = JSON.parse(message.body);
                 if (event.status === 'NO_ROOM') {
+                    toast.show('info', 'This room was deleted.');
                     navigate('/Home');
                     return;
                 }
+                if (event.status === 'PARTNER_LEFT') {
+                    setPartnerLeft(true);
+                    toast.show('info', `${partnerName || 'Your partner'} removed this room from their list. You can still use it.`);
+                }
                 if (event.status === 'PAIRED' && event.partner) {
                     setPartnerName(event.partner);
+                    setPartnerLeft(false);
                 }
             });
+        };
+        client.onStompError = (frame) => {
+            const err = parseStompError(frame);
+            toast.show('error', err.message);
+            if (err.code === 'UNAUTHORIZED') client.deactivate();
         };
 
         client.activate();
@@ -109,30 +126,30 @@ export function OptionScreen() {
             if (subscription) subscription.unsubscribe();
             client.deactivate();
         };
-    }, [session, roomCode, apiUrl, navigate]);
+    }, [session, roomCode, navigate, toast, partnerName]);
 
-    const breakLink = async () => {
-        if (!session) return;
+    const deleteRoom = async () => {
+        if (!session || !roomCode) return;
         try {
-            const res = await fetch(`${apiUrl}/room/leave`, {
-                method: 'POST',
-                headers: { Authorization: `Bearer ${session.access_token}` },
-            });
-            if (res.ok) {
-                navigate('/Home');
-            }
-        } catch {
-            // ignore
+            await apiRequest<void>(`/room/${roomCode}`, { method: 'DELETE', token: session.access_token });
+            toast.show('success', `Room ${roomCode} removed from your list.`);
+            navigate('/Home');
+        } catch (e) {
+            toast.showError(e);
+        } finally {
+            setConfirmDelete(false);
+            setMenuOpen(false);
         }
     };
 
-    const handleMenuItemClick = (action: 'logout' | 'breaklink') => {
-        setMenuOpen(false);
-        if (action === 'logout') {
-            logout();
-        } else if (action === 'breaklink') {
-            breakLink();
+    const handleMenuItemClick = (action: 'logout' | 'rooms' | 'delete') => {
+        if (action === 'delete') {
+            setConfirmDelete(true);
+            return;
         }
+        setMenuOpen(false);
+        if (action === 'logout') logout();
+        else navigate('/Home');
     };
 
     if (!imagesLoaded) {
@@ -171,7 +188,7 @@ export function OptionScreen() {
                         animate={{ opacity: 1, y: 0 }}
                         transition={{ duration: 0.2 }}
                     >
-                        {partnerName || 'Partner'}
+                        {partnerName || 'Partner'}{partnerLeft ? ' (left)' : ''}
                     </motion.div>
                 )}
             </div>
@@ -199,7 +216,8 @@ export function OptionScreen() {
                 </motion.p>
                 <motion.button
                     className="lets-doodle-btn"
-                    onClick={() => navigate('/playground')}
+                    onClick={() => roomCode && navigate(`/playground?room=${roomCode}`)}
+                    disabled={!roomCode}
                     initial={{ opacity: 0, y: 20 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.8, delay: 0.3 }}
@@ -257,11 +275,22 @@ export function OptionScreen() {
                     exit={{ opacity: 0, scale: 0.8, y: 10 }}
                     transition={{ duration: 0.2 }}
                 >
+                    <button className="menu-item" onClick={() => handleMenuItemClick('rooms')}>
+                        My Rooms
+                    </button>
+                    {confirmDelete ? (
+                        <>
+                            <span className="menu-item menu-confirm">Remove this room from your list?</span>
+                            <button className="menu-item menu-danger" onClick={deleteRoom}>Yes, remove</button>
+                            <button className="menu-item" onClick={() => setConfirmDelete(false)}>Keep it</button>
+                        </>
+                    ) : (
+                        <button className="menu-item menu-danger" onClick={() => handleMenuItemClick('delete')}>
+                            Delete Room
+                        </button>
+                    )}
                     <button className="menu-item" onClick={() => handleMenuItemClick('logout')}>
                         Sign Out
-                    </button>
-                    <button className="menu-item" onClick={() => handleMenuItemClick('breaklink')}>
-                        Break Link
                     </button>
                 </motion.div>
             )}

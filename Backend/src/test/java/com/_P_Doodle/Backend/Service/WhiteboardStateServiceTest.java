@@ -2,6 +2,8 @@ package com._P_Doodle.Backend.Service;
 
 import com._P_Doodle.Backend.Model.DrawEvent;
 import com._P_Doodle.Backend.Model.Room;
+import com._P_Doodle.Backend.Model.SnapshotMessage;
+import com._P_Doodle.Backend.Model.StrokePoint;
 import com._P_Doodle.Backend.Model.StrokeSnapshot;
 import com._P_Doodle.Backend.Model.WhiteboardSnapshot;
 import com._P_Doodle.Backend.Model.WhiteboardStateResponse;
@@ -10,12 +12,14 @@ import com._P_Doodle.Backend.Repository.WhiteboardSnapshotRepository;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
+import org.springframework.amqp.AmqpConnectException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -23,10 +27,20 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.ArgumentMatchers.anyLong;
 
 @ExtendWith(MockitoExtension.class)
 class WhiteboardStateServiceTest {
@@ -46,18 +60,22 @@ class WhiteboardStateServiceTest {
 
     @BeforeEach
     void setUp() {
-        whiteboardStateService = new WhiteboardStateService(roomRepository, snapshotRepository, objectMapper);
+        // Direct executor: snapshots are persisted synchronously so tests can verify them.
+        whiteboardStateService = new WhiteboardStateService(
+                new RoomMembershipCache(roomRepository), roomRepository, snapshotRepository, objectMapper, Runnable::run);
 
         Room room = new Room();
         room.setRoomCode(roomCode);
         room.setUser1Id(UUID.fromString(userId));
         room.setUser2Id(UUID.fromString(otherUserId));
 
-        when(roomRepository.findByRoomCode(roomCode)).thenReturn(Optional.of(room));
+        lenient().when(roomRepository.findByRoomCode(roomCode)).thenReturn(Optional.of(room));
         // Not every test reaches the snapshot lookup (e.g. tests that fail room
         // membership validation before state loading happens), so this stub is
         // lenient to avoid Mockito's strict "unnecessary stubbing" check.
         lenient().when(snapshotRepository.findByRoomCode(roomCode)).thenReturn(Optional.empty());
+        // Snapshots are only inserted for rooms that still exist.
+        lenient().when(roomRepository.existsByRoomCode(roomCode)).thenReturn(true);
     }
 
     @Test
@@ -97,6 +115,207 @@ class WhiteboardStateServiceTest {
         WhiteboardStateResponse state = whiteboardStateService.getState(roomCode, userId);
         assertEquals(1, state.getStrokes().size());
         assertEquals("theirs", state.getStrokes().get(0).getStrokeId());
+    }
+
+    @Test
+    void shouldCoalesceQueuedSnapshotsIntoLatestState() throws Exception {
+        List<Runnable> queued = new ArrayList<>();
+        WhiteboardStateService service = new WhiteboardStateService(
+                new RoomMembershipCache(roomRepository), roomRepository, snapshotRepository, objectMapper, queued::add);
+
+        service.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1"));
+        service.applyEvent(drawEvent("END", userId, 2.0, 2.0, "s1"));
+        service.applyEvent(drawEvent("START", userId, 3.0, 3.0, "s2"));
+        service.applyEvent(drawEvent("END", userId, 4.0, 4.0, "s2"));
+
+        // Two END events while the writer had not yet run: one task, one save.
+        assertEquals(1, queued.size());
+        verify(snapshotRepository, never()).save(any());
+        queued.get(0).run();
+
+        ArgumentCaptor<WhiteboardSnapshot> captor = ArgumentCaptor.forClass(WhiteboardSnapshot.class);
+        verify(snapshotRepository, times(1)).save(captor.capture());
+        assertEquals(4L, captor.getValue().getVersion());
+        List<StrokeSnapshot> strokes = objectMapper.readValue(captor.getValue().getSnapshotJson(), new TypeReference<List<StrokeSnapshot>>() {});
+        assertEquals(2, strokes.size());
+    }
+
+    @Test
+    void shouldPublishToRabbitInsteadOfSavingWhenEnabled() {
+        SnapshotPublisher publisher = mock(SnapshotPublisher.class);
+        whiteboardStateService.setSnapshotPublisher(publisher);
+
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1"));
+        whiteboardStateService.applyEvent(drawEvent("END", userId, 2.0, 2.0, "s1"));
+
+        ArgumentCaptor<SnapshotMessage> captor = ArgumentCaptor.forClass(SnapshotMessage.class);
+        verify(publisher).publish(captor.capture());
+        assertEquals(roomCode, captor.getValue().roomCode());
+        assertEquals(2L, captor.getValue().version());
+        verify(snapshotRepository, never()).save(any());
+    }
+
+    @Test
+    void shouldFallBackToDirectSaveWhenRabbitIsDown() {
+        SnapshotPublisher publisher = mock(SnapshotPublisher.class);
+        doThrow(new AmqpConnectException(new java.net.ConnectException("refused"))).when(publisher).publish(any());
+        whiteboardStateService.setSnapshotPublisher(publisher);
+
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1"));
+        whiteboardStateService.applyEvent(drawEvent("END", userId, 2.0, 2.0, "s1"));
+
+        verify(snapshotRepository).save(any());
+    }
+
+    @Test
+    void shouldSkipStaleSnapshot() {
+        when(snapshotRepository.updateIfNewer(eq(roomCode), eq(3L), anyString(), any())).thenReturn(0);
+        when(snapshotRepository.existsByRoomCode(roomCode)).thenReturn(true);
+
+        whiteboardStateService.saveSnapshotIfNewer(new SnapshotMessage(roomCode, 3L, "[]"));
+
+        verify(snapshotRepository, never()).save(any());
+    }
+
+    @Test
+    void shouldUpdateExistingSnapshotAtomically() {
+        when(snapshotRepository.updateIfNewer(eq(roomCode), eq(5L), anyString(), any())).thenReturn(1);
+
+        whiteboardStateService.saveSnapshotIfNewer(new SnapshotMessage(roomCode, 5L, "[]"));
+
+        verify(snapshotRepository, never()).existsByRoomCode(any());
+        verify(snapshotRepository, never()).save(any());
+    }
+
+    @Test
+    void shouldHandleEndWithOnlyBatchPointsAndNoStart() {
+        DrawEvent end = drawEvent("END", userId, 0, 0, "orphan");
+        end.setX(null);
+        end.setY(null);
+        end.setPoints(List.of(new StrokePoint(5.0, 5.0), new StrokePoint(6.0, 6.0)));
+
+        whiteboardStateService.applyEvent(end);
+
+        WhiteboardStateResponse state = whiteboardStateService.getState(roomCode, userId);
+        assertEquals(1, state.getStrokes().size());
+        assertEquals(2, state.getStrokes().get(0).getPoints().size());
+    }
+
+    @Test
+    void shouldRejectOversizedEventFields() {
+        DrawEvent longId = drawEvent("START", userId, 1.0, 1.0, "x".repeat(WhiteboardStateService.MAX_STROKE_ID_LENGTH + 1));
+        assertThrows(IllegalArgumentException.class, () -> whiteboardStateService.applyEvent(longId));
+
+        DrawEvent bigThickness = drawEvent("START", userId, 1.0, 1.0, "s1");
+        bigThickness.setThickness(WhiteboardStateService.MAX_THICKNESS + 1);
+        assertThrows(IllegalArgumentException.class, () -> whiteboardStateService.applyEvent(bigThickness));
+
+        DrawEvent manyPoints = drawEvent("MOVE", userId, 1.0, 1.0, "s1");
+        manyPoints.setPoints(java.util.Collections.nCopies(WhiteboardStateService.MAX_POINTS_PER_EVENT + 1, new StrokePoint(1.0, 1.0)));
+        assertThrows(IllegalArgumentException.class, () -> whiteboardStateService.applyEvent(manyPoints));
+    }
+
+    @Test
+    void shouldStopGrowingAStrokeAtThePointCap() {
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 0.0, 0.0, "big"));
+        int events = WhiteboardStateService.MAX_POINTS_PER_STROKE / WhiteboardStateService.MAX_POINTS_PER_EVENT + 5;
+        for (int e = 0; e < events; e++) {
+            DrawEvent move = drawEvent("MOVE", userId, 0.0, 0.0, "big");
+            List<StrokePoint> pts = new ArrayList<>();
+            for (int i = 0; i < WhiteboardStateService.MAX_POINTS_PER_EVENT; i++) {
+                pts.add(new StrokePoint(e * 10_000.0 + i, 1.0));
+            }
+            move.setPoints(pts);
+            whiteboardStateService.applyEvent(move);
+        }
+        whiteboardStateService.applyEvent(drawEvent("END", userId, 99999.0, 1.0, "big"));
+
+        WhiteboardStateResponse state = whiteboardStateService.getState(roomCode, userId);
+        assertEquals(WhiteboardStateService.MAX_POINTS_PER_STROKE, state.getStrokes().get(0).getPoints().size());
+    }
+
+    @Test
+    void closeRoomSavesTheBoardThenFreesMemory() {
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1"));
+        whiteboardStateService.applyEvent(drawEvent("MOVE", userId, 2.0, 2.0, "s1")); // in progress, not END'd
+        clearInvocations(snapshotRepository);
+
+        assertTrue(whiteboardStateService.closeRoom(roomCode));
+
+        ArgumentCaptor<WhiteboardSnapshot> captor = ArgumentCaptor.forClass(WhiteboardSnapshot.class);
+        verify(snapshotRepository).save(captor.capture());
+        assertEquals(2L, captor.getValue().getVersion());
+        assertTrue(captor.getValue().getSnapshotJson().contains("s1"), "the in-progress stroke is saved too");
+        assertFalse(whiteboardStateService.isLoaded(roomCode), "memory is freed after the save");
+    }
+
+    @Test
+    void closeRoomKeepsTheBoardInMemoryWhenTheSaveFails() {
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1"));
+        when(snapshotRepository.updateIfNewer(any(), anyLong(), any(), any()))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("db down"));
+
+        assertFalse(whiteboardStateService.closeRoom(roomCode));
+        assertTrue(whiteboardStateService.isLoaded(roomCode), "nothing is lost: the board stays until a save succeeds");
+    }
+
+    @Test
+    void closeRoomWithoutChangesFreesWithoutWriting() {
+        whiteboardStateService.getState(roomCode, userId); // loads the (empty) board
+        assertTrue(whiteboardStateService.closeRoom(roomCode));
+        verify(snapshotRepository, never()).save(any());
+        verify(snapshotRepository, never()).updateIfNewer(any(), anyLong(), any(), any());
+        assertFalse(whiteboardStateService.isLoaded(roomCode));
+    }
+
+    @Test
+    void aClosedRoomReloadsFromTheDatabaseOnTheNextEvent() {
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1"));
+        whiteboardStateService.applyEvent(drawEvent("END", userId, 2.0, 2.0, "s1"));
+        assertTrue(whiteboardStateService.closeRoom(roomCode));
+
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 3.0, 3.0, "s2"));
+        assertTrue(whiteboardStateService.isLoaded(roomCode));
+        verify(snapshotRepository, atLeast(2)).findByRoomCode(roomCode); // loaded again after the close
+    }
+
+    @Test
+    void discardRoomDropsTheBoardWithoutSaving() {
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1"));
+        clearInvocations(snapshotRepository);
+
+        whiteboardStateService.discardRoom(roomCode);
+
+        assertFalse(whiteboardStateService.isLoaded(roomCode));
+        verify(snapshotRepository, never()).save(any());
+    }
+
+    @Test
+    void aDatabaseFailureWhileLoadingIsNotCachedAsAnEmptyBoard() {
+        when(snapshotRepository.findByRoomCode(roomCode))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("db down"))
+                .thenReturn(Optional.empty());
+
+        assertThrows(org.springframework.dao.DataAccessException.class,
+                () -> whiteboardStateService.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1")));
+        assertFalse(whiteboardStateService.isLoaded(roomCode), "a failed load must not leave an empty board behind");
+
+        whiteboardStateService.applyEvent(drawEvent("START", userId, 1.0, 1.0, "s1")); // DB back: works
+        assertTrue(whiteboardStateService.isLoaded(roomCode));
+    }
+
+    @Test
+    void snapshotsAreNotCreatedForADeletedRoom() {
+        when(roomRepository.existsByRoomCode(roomCode)).thenReturn(false);
+        whiteboardStateService.saveSnapshotIfNewer(new SnapshotMessage(roomCode, 7L, "[]"));
+        verify(snapshotRepository, never()).save(any());
+    }
+
+    @Test
+    void getStateForANonMemberIsNotFound() {
+        com._P_Doodle.Backend.Api.ApiException e = assertThrows(com._P_Doodle.Backend.Api.ApiException.class,
+                () -> whiteboardStateService.getState(roomCode, "33333333-3333-3333-3333-333333333333"));
+        assertEquals("ROOM_NOT_FOUND", e.getCode());
     }
 
     @Test

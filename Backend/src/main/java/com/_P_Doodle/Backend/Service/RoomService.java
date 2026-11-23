@@ -1,294 +1,305 @@
 package com._P_Doodle.Backend.Service;
 
+import com._P_Doodle.Backend.Api.ApiException;
 import com._P_Doodle.Backend.Model.Room;
 import com._P_Doodle.Backend.Model.RoomStatusEvent;
 import com._P_Doodle.Backend.Model.User;
 import com._P_Doodle.Backend.Repository.RoomRepository;
 import com._P_Doodle.Backend.Repository.UserRepository;
+import com._P_Doodle.Backend.Repository.WhiteboardSnapshotRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.security.SecureRandom;
 import java.time.LocalDateTime;
-import java.util.HashMap;
-import java.util.Map;
+import java.time.ZoneId;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+/**
+ * Saved rooms. A user keeps up to {@code app.rooms.max-saved} rooms (created or joined) and can
+ * reopen any of them later. Deleting removes the room from that user's list only; the room and
+ * its board are deleted from the database once no member has it any more.
+ */
 @Service
 public class RoomService {
 
     private static final Logger log = LoggerFactory.getLogger(RoomService.class);
+    private static final String CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I
+    private static final int CODE_LENGTH = 6;
+    static final long JOIN_WINDOW_MINUTES = 10;
+    // SecureRandom, not Math.random: a room code is a join credential, so it must not be predictable.
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    public record RoomSummary(
+            String code,
+            String status,          // WAITING (no partner yet) or PAIRED
+            String partner,
+            String partnerEmail,
+            boolean partnerLeft,    // the partner removed this room from their list
+            boolean owner,          // true for the member who created it
+            long createdAt,         // epoch millis
+            Long joinExpiresAt) {   // epoch millis, WAITING rooms only
+    }
+
+    public record RoomList(List<RoomSummary> rooms, int max) {}
 
     private final RoomRepository roomRepository;
     private final UserRepository userRepository;
+    private final WhiteboardSnapshotRepository snapshotRepository;
     private final RoomRealtimeBroadcaster roomRealtimeBroadcaster;
+    private final RoomMembershipCache membershipCache;
+    private final WhiteboardStateService whiteboardStateService;
+    private final RoomPresenceTracker presenceTracker;
+    private final int maxSavedRooms;
 
     public RoomService(RoomRepository roomRepository, UserRepository userRepository,
-                       RoomRealtimeBroadcaster roomRealtimeBroadcaster) {
+                       WhiteboardSnapshotRepository snapshotRepository,
+                       RoomRealtimeBroadcaster roomRealtimeBroadcaster,
+                       RoomMembershipCache membershipCache,
+                       WhiteboardStateService whiteboardStateService,
+                       RoomPresenceTracker presenceTracker,
+                       @Value("${app.rooms.max-saved:5}") int maxSavedRooms) {
         this.roomRepository = roomRepository;
         this.userRepository = userRepository;
+        this.snapshotRepository = snapshotRepository;
         this.roomRealtimeBroadcaster = roomRealtimeBroadcaster;
+        this.membershipCache = membershipCache;
+        this.whiteboardStateService = whiteboardStateService;
+        this.presenceTracker = presenceTracker;
+        this.maxSavedRooms = maxSavedRooms;
+    }
+
+    public static boolean isValidCode(String code) {
+        if (code == null || code.length() != CODE_LENGTH) return false;
+        for (char c : code.toCharArray()) {
+            if (CODE_CHARS.indexOf(c) < 0) return false;
+        }
+        return true;
+    }
+
+    // ---------- queries ----------
+
+    @Transactional
+    public RoomList listRooms(String userId) {
+        UUID user = UUID.fromString(userId);
+        deleteExpiredWaitingRooms(user);
+        List<RoomSummary> rooms = roomRepository.findSavedRooms(user).stream()
+                .map(r -> summarize(r, user))
+                .toList();
+        return new RoomList(rooms, maxSavedRooms);
+    }
+
+    @Transactional
+    public RoomSummary getRoom(String userId, String code) {
+        UUID user = UUID.fromString(userId);
+        deleteExpiredWaitingRooms(user);
+        Room room = findActiveRoom(code, user, false);
+        return summarize(room, user);
+    }
+
+    // ---------- create / join ----------
+
+    @Transactional
+    public RoomSummary createRoom(String userId) {
+        UUID user = UUID.fromString(userId);
+        lockUser(userId);
+        deleteExpiredWaitingRooms(user);
+        requireFreeSlot(user, "create a new room");
+
+        String code;
+        do {
+            code = generateRoomCode();
+        } while (roomRepository.existsByRoomCode(code));
+
+        Room room = new Room();
+        room.setRoomCode(code);
+        room.setUser1Id(user);
+        room.setIsLocked(false);
+        room.setCreatedAt(LocalDateTime.now());
+        roomRepository.save(room);
+        log.info("createRoom: user {} created room {}", userId, code);
+        return summarize(room, user);
+    }
+
+    @Transactional
+    public RoomSummary joinRoom(String userId, String code) {
+        UUID user = UUID.fromString(userId);
+        if (!isValidCode(code)) {
+            throw ApiException.badRequest("INVALID_CODE", "Room codes are 6 letters and numbers.");
+        }
+        lockUser(userId);
+        Room room = roomRepository.findByRoomCodeForUpdate(code)
+                .orElseThrow(() -> ApiException.notFound("ROOM_NOT_FOUND", "No room with that code. Check the code and try again."));
+
+        if (room.isActiveMember(user)) {
+            return summarize(room, user); // already in my list: just reopen it
+        }
+        if (room.isMember(user)) {
+            // I removed it earlier but my partner kept it: rejoining takes a slot again.
+            requireFreeSlot(user, "rejoin this room");
+            room.setRemoved(user, false);
+            roomRepository.save(room);
+            afterCommit(() -> membershipCache.invalidate(code));
+            return summarize(room, user);
+        }
+        if (room.getUser2Id() != null) {
+            throw ApiException.conflict("ROOM_FULL", "This room already has two members.");
+        }
+        if (isExpired(room)) {
+            throw ApiException.gone("ROOM_EXPIRED", "This room code has expired. Ask your friend for a new one.");
+        }
+        requireFreeSlot(user, "join another room");
+
+        room.setUser2Id(user);
+        room.setIsLocked(true);
+        roomRepository.save(room);
+        log.info("joinRoom: user {} joined room {}", userId, code);
+
+        String joinerName = userRepository.findById(userId).map(User::getName).orElse("Your partner");
+        String joinerEmail = userRepository.findById(userId).map(User::getEmail).orElse("");
+        afterCommit(() -> {
+            membershipCache.invalidate(code);
+            broadcast(code, "PAIRED", joinerName, joinerEmail, "Partner joined room");
+        });
+        return summarize(room, user);
+    }
+
+    // ---------- delete ----------
+
+    /**
+     * Removes the room from this user's list. If no member has it any more, the room, its saved
+     * board and its in-memory state are deleted.
+     */
+    @Transactional
+    public void deleteRoom(String userId, String code) {
+        UUID user = UUID.fromString(userId);
+        Room room = findActiveRoom(code, user, true);
+        room.setRemoved(user, true);
+
+        if (room.activeMemberCount() == 0) {
+            deleteCompletely(room);
+            log.info("deleteRoom: user {} deleted room {} (no members left)", userId, code);
+        } else {
+            roomRepository.save(room);
+            log.info("deleteRoom: user {} removed room {} from their list (partner keeps it)", userId, code);
+            afterCommit(() -> {
+                membershipCache.invalidate(code);
+                broadcast(code, "PARTNER_LEFT", null, null, "Your partner removed this room from their list.");
+            });
+        }
+    }
+
+    // ---------- helpers ----------
+
+    private void deleteCompletely(Room room) {
+        String code = room.getRoomCode();
+        snapshotRepository.deleteByRoomCode(code);
+        roomRepository.delete(room);
+        afterCommit(() -> {
+            whiteboardStateService.discardRoom(code);
+            presenceTracker.forget(code);
+            membershipCache.invalidate(code);
+            broadcast(code, "NO_ROOM", null, null, "Room deleted");
+        });
+    }
+
+    /** A never-joined room past its join window only holds a slot, so it is cleaned up. */
+    private void deleteExpiredWaitingRooms(UUID user) {
+        for (Room room : roomRepository.findSavedRooms(user)) {
+            if (user.equals(room.getUser1Id()) && isExpired(room)) {
+                log.info("Deleting expired, never-joined room {}", room.getRoomCode());
+                deleteCompletely(room);
+            }
+        }
+    }
+
+    private Room findActiveRoom(String code, UUID user, boolean forUpdate) {
+        if (!isValidCode(code)) {
+            throw ApiException.notFound("ROOM_NOT_FOUND", "This room doesn't exist or you are no longer a member.");
+        }
+        Optional<Room> room = forUpdate ? roomRepository.findByRoomCodeForUpdate(code) : roomRepository.findByRoomCode(code);
+        return room.filter(r -> r.isActiveMember(user))
+                .orElseThrow(() -> ApiException.notFound("ROOM_NOT_FOUND", "This room doesn't exist or you are no longer a member."));
+    }
+
+    private void requireFreeSlot(UUID user, String action) {
+        if (roomRepository.countSavedRooms(user) >= maxSavedRooms) {
+            throw ApiException.conflict("ROOM_LIMIT", "You already have " + maxSavedRooms
+                    + " saved rooms. Delete one to " + action + ".");
+        }
+    }
+
+    private void lockUser(String userId) {
+        userRepository.findByIdForUpdate(userId)
+                .orElseThrow(() -> ApiException.notFound("USER_NOT_FOUND", "Your account was not found. Please sign in again."));
+    }
+
+    private boolean isExpired(Room room) {
+        return room.getUser2Id() == null
+                && room.getCreatedAt().plusMinutes(JOIN_WINDOW_MINUTES).isBefore(LocalDateTime.now());
+    }
+
+    private RoomSummary summarize(Room room, UUID user) {
+        UUID partnerId = room.partnerOf(user);
+        String partner = null;
+        String partnerEmail = null;
+        if (partnerId != null) {
+            Optional<User> p = userRepository.findById(partnerId.toString());
+            partner = p.map(User::getName).orElse("Partner");
+            partnerEmail = p.map(User::getEmail).orElse("");
+        }
+        long created = toMillis(room.getCreatedAt());
+        boolean waiting = room.getUser2Id() == null;
+        return new RoomSummary(
+                room.getRoomCode(),
+                waiting ? "WAITING" : "PAIRED",
+                partner,
+                partnerEmail,
+                partnerId != null && room.partnerRemoved(user),
+                user.equals(room.getUser1Id()),
+                created,
+                waiting ? created + JOIN_WINDOW_MINUTES * 60_000 : null);
+    }
+
+    private static long toMillis(LocalDateTime t) {
+        return t.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
     }
 
     private String generateRoomCode() {
-        String chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // No confusing chars
-        StringBuilder code = new StringBuilder();
-        for (int i = 0; i < 6; i++) {
-            int index = (int) (Math.random() * chars.length());
-            code.append(chars.charAt(index));
+        StringBuilder code = new StringBuilder(CODE_LENGTH);
+        for (int i = 0; i < CODE_LENGTH; i++) {
+            code.append(CODE_CHARS.charAt(RANDOM.nextInt(CODE_CHARS.length())));
         }
         return code.toString();
     }
 
-    private static final long ROOM_EXPIRY_MINUTES = 10;
-
-    private boolean isExpired(Room room) {
-        return !room.getIsLocked() && room.getCreatedAt().plusMinutes(ROOM_EXPIRY_MINUTES).isBefore(LocalDateTime.now());
-    }
-
-    @Transactional
-    public Map<String, Object> createRoom(String userId) {
-        UUID userUuid = UUID.fromString(userId);
-        
-        // Check if user already has a room
-        Optional<Room> existingRoom = roomRepository.findByUserId(userUuid);
-        if (existingRoom.isPresent()) {
-            Room room = existingRoom.get();
-
-            // An unpaired room past its join window is dead weight - clear it out
-            // instead of repeatedly handing back a code that joinRoom() will reject.
-            if (isExpired(room)) {
-                roomRepository.delete(room);
-                userRepository.findById(userId).ifPresent(u -> {
-                    u.setRoomId(null);
-                    userRepository.save(u);
-                });
-            } else {
-                Map<String, Object> response = new HashMap<>();
-                response.put("code", room.getRoomCode());
-                response.put("status", room.getIsLocked() ? "PAIRED" : "WAITING");
-                if (room.getIsLocked()) {
-                    response.put("partner", getPartnerName(room, userUuid));
-                }
-                return response;
-            }
-        }
-
-        // Generate unique code
-        String roomCode;
-        do {
-            roomCode = generateRoomCode();
-        } while (roomRepository.existsByRoomCode(roomCode));
-
-        // Create new room
-        Room room = new Room();
-        room.setRoomCode(roomCode);
-        room.setUser1Id(userUuid);
-        room.setIsLocked(false);
-        room.setCreatedAt(LocalDateTime.now());
-        roomRepository.save(room);
-
-        // Update user
-        Optional<User> userOpt = userRepository.findById(userId);
-        if (userOpt.isPresent()) {
-            User user = userOpt.get();
-            user.setRoomId(room.getId());
-            userRepository.save(user);
-        }
-
-        Map<String, Object> response = new HashMap<>();
-        response.put("code", roomCode);
-        response.put("status", "WAITING");
-        return response;
-    }
-
-    @Transactional
-    public Map<String, Object> joinRoom(String userId, String roomCode) {
-        UUID userUuid = UUID.fromString(userId);
-
-        // Check if user already in a room. A stale, never-joined room that has
-        // already passed its expiry window shouldn't block the user from joining
-        // a different room - clean it up automatically instead of hard-blocking.
-        Optional<Room> userRoom = roomRepository.findByUserId(userUuid);
-        if (userRoom.isPresent()) {
-            Room existing = userRoom.get();
-            log.info("joinRoom: user {} attempting to join {} but already has room {} (locked={}, createdAt={})",
-                    userId, roomCode, existing.getRoomCode(), existing.getIsLocked(), existing.getCreatedAt());
-            if (isExpired(existing)) {
-                roomRepository.delete(existing);
-                userRepository.findById(userId).ifPresent(u -> {
-                    u.setRoomId(null);
-                    userRepository.save(u);
-                });
-                log.info("joinRoom: cleaned up expired existing room {} for user {}", existing.getRoomCode(), userId);
-            } else {
-                throw new RuntimeException("You are already in a room");
-            }
-        }
-
-        // Lock and get room
-        Optional<Room> roomOpt = roomRepository.findByRoomCodeForUpdate(roomCode);
-        if (!roomOpt.isPresent()) {
-            throw new RuntimeException("Invalid room code");
-        }
-
-        Room room = roomOpt.get();
-
-        // Validate
-        if (room.getIsLocked()) {
-            throw new RuntimeException("Room is already full");
-        }
-
-        if (room.getUser1Id().equals(userUuid)) {
-            throw new RuntimeException("Cannot join your own room");
-        }
-
-        // Check room age (10 minutes expiry)
-        if (isExpired(room)) {
-            throw new RuntimeException("Room code expired");
-        }
-
-        // Join room
-        room.setUser2Id(userUuid);
-        room.setIsLocked(true);
-        roomRepository.save(room);
-
-        // Update user
-        Optional<User> userOpt = userRepository.findById(userId);
-        if (userOpt.isPresent()) {
-            User user = userOpt.get();
-            user.setRoomId(room.getId());
-            userRepository.save(user);
-        }
-
-        // Get names
-        String user1Name = getUserName(room.getUser1Id().toString());
-        String user2Name = getUserName(userUuid.toString());
-        String user1Email = getUserEmail(room.getUser1Id().toString());
-
-        Map<String, Object> response = new HashMap<>();
-        response.put("status", "PAIRED");
-        response.put("user1", user1Name);
-        response.put("user2", user2Name);
-        response.put("roomCode", roomCode);
-        // Provide partner name immediately for the joining user (user2)
-        response.put("partner", user1Name);
-        response.put("partnerEmail", user1Email);
-
-        // A realtime notification failure must never roll back a successful pairing.
+    private void broadcast(String code, String status, String partner, String partnerEmail, String message) {
+        // A realtime notification failure must never undo a committed change.
         try {
-            roomRealtimeBroadcaster.broadcast(roomCode, new RoomStatusEvent(
-                    roomCode,
-                    "PAIRED",
-                    user2Name,
-                    getUserEmail(userUuid.toString()),
-                    "Partner joined room"
-            ));
+            roomRealtimeBroadcaster.broadcast(code, new RoomStatusEvent(code, status, partner, partnerEmail, message));
         } catch (Exception e) {
-            log.warn("Failed to publish PAIRED room status for room {}: {}", roomCode, e.getMessage(), e);
+            log.warn("Failed to publish {} room status for room {}: {}", status, code, e.getMessage());
         }
-
-        return response;
     }
 
-    public Map<String, Object> getRoomStatus(String userId) {
-        UUID userUuid = UUID.fromString(userId);
-        Optional<Room> roomOpt = roomRepository.findByUserId(userUuid);
-
-        Map<String, Object> response = new HashMap<>();
-        
-        if (!roomOpt.isPresent()) {
-            response.put("status", "NO_ROOM");
-            return response;
-        }
-
-        Room room = roomOpt.get();
-        response.put("code", room.getRoomCode());
-        response.put("roomCode", room.getRoomCode()); // Add roomCode field for consistency
-        
-        if (room.getIsLocked()) {
-            response.put("status", "PAIRED");
-            response.put("partner", getPartnerName(room, userUuid));
-            response.put("partnerEmail", getPartnerEmail(room, userUuid));
+    /** Runs after the transaction commits (or immediately outside one), so side effects never precede a rollback. */
+    private static void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
         } else {
-            response.put("status", "WAITING");
-        }
-
-        return response;
-    }
-
-    private String getUserName(String userId) {
-        Optional<User> userOpt = userRepository.findById(userId);
-        return userOpt.map(User::getName).orElse("Unknown");
-    }
-
-    private String getPartnerName(Room room, UUID currentUserId) {
-        UUID partnerId = room.getUser1Id().equals(currentUserId) ? 
-                         room.getUser2Id() : room.getUser1Id();
-        return getUserName(partnerId.toString());
-    }
-
-    private String getUserEmail(String userId) {
-        Optional<User> userOpt = userRepository.findById(userId);
-        return userOpt.map(User::getEmail).orElse("");
-    }
-
-    private String getPartnerEmail(Room room, UUID currentUserId) {
-        UUID partnerId = room.getUser1Id().equals(currentUserId) ?
-                         room.getUser2Id() : room.getUser1Id();
-        return getUserEmail(partnerId != null ? partnerId.toString() : "");
-    }
-
-    @Transactional
-    public void leaveRoom(String userId) {
-        UUID userUuid = UUID.fromString(userId);
-        Optional<Room> roomOpt = roomRepository.findByUserId(userUuid);
-        
-        if (roomOpt.isPresent()) {
-            Room room = roomOpt.get();
-            String roomCode = room.getRoomCode();
-            log.info("leaveRoom: user {} is leaving room {} (user1={}, user2={}) - deleting room and clearing both participants",
-                    userId, roomCode, room.getUser1Id(), room.getUser2Id());
-            // Clear room linkage for both participants, then remove the room
-            if (room.getUser1Id() != null) {
-                userRepository.findById(room.getUser1Id().toString()).ifPresent(u -> {
-                    u.setRoomId(null);
-                    userRepository.save(u);
-                });
-            }
-            if (room.getUser2Id() != null) {
-                userRepository.findById(room.getUser2Id().toString()).ifPresent(u -> {
-                    u.setRoomId(null);
-                    userRepository.save(u);
-                });
-            }
-            roomRepository.delete(room);
-            log.info("leaveRoom: room {} deleted for user {}", roomCode, userId);
-
-            // A realtime notification failure must never roll back the leave itself.
-            try {
-                roomRealtimeBroadcaster.broadcast(roomCode, new RoomStatusEvent(
-                        roomCode,
-                        "NO_ROOM",
-                        null,
-                        null,
-                        "Room closed"
-                ));
-            } catch (Exception e) {
-                log.warn("Failed to publish NO_ROOM room status for room {}: {}", roomCode, e.getMessage(), e);
-            }
-        } else {
-            log.info("leaveRoom called for user {} but no room was found for them", userId);
-        }
-        
-        // Clear user's room association
-        Optional<User> userOpt = userRepository.findById(userId);
-        if (userOpt.isPresent()) {
-            User user = userOpt.get();
-            user.setRoomId(null);
-            userRepository.save(user);
+            action.run();
         }
     }
 }

@@ -1,3 +1,8 @@
+server:
+  # Trust X-Forwarded-For only from private-range proxies (Tomcat's default internal-proxy list),
+  # so rate limiting sees the real client IP behind Nginx and a client cannot spoof it.
+  forward-headers-strategy: native
+
 spring:
   application:
     name: Backend
@@ -6,8 +11,12 @@ spring:
     username: ${DB_USERNAME}
     password: ${DB_PASSWORD}
     hikari:
-      minimum-idle: 2
-      maximum-pool-size: 8
+      # Draw events no longer touch the DB (membership is cached, snapshots are
+      # written in the background), so 8 is enough for most loads. Raise
+      # DB_POOL_SIZE only if your Supabase pooler plan allows it: the limit is
+      # shared by all instances (2 instances x 20 = 40 client connections).
+      minimum-idle: ${DB_POOL_MIN_IDLE:2}
+      maximum-pool-size: ${DB_POOL_SIZE:8}
       idle-timeout: 300000
       max-lifetime: 1800000
     driver-class-name: org.postgresql.Driver
@@ -15,26 +24,76 @@ spring:
   jpa:
     hibernate:
       ddl-auto: update
-    show-sql: true
+    show-sql: ${JPA_SHOW_SQL:false}
     properties:
       hibernate:
         dialect: org.hibernate.dialect.PostgreSQLDialect
+
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
+    listener:
+      simple:
+        default-requeue-rejected: false   # failed messages go to the dead-letter queue
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 500ms
+          multiplier: 2
 
   security:
     oauth2:
       resourceserver:
         jwt:
           issuer-uri: https://${DB_ISSUER_URI}.supabase.co/auth/v1
+          # Reject tokens not meant for this API. Supabase user access tokens carry
+          # aud=authenticated. Applies to REST and to the websocket CONNECT (same JwtDecoder).
+          audiences: ${JWT_AUDIENCE:authenticated}
   
 app:
+  cors:
+    # Browser origins allowed to call the API and open the websocket (comma-separated patterns).
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*,https://3pdoodle.vercel.app,https://*.aravindc.dev}
+  rooms:
+    max-saved: ${ROOMS_MAX_SAVED:5}                       # rooms a user can keep (created + joined)
+    close-grace-seconds: ${ROOM_CLOSE_GRACE_SECONDS:30}   # wait after the last viewer leaves before saving + freeing the board
+  ratelimit:
+    enabled: ${RATE_LIMIT_ENABLED:true}
+    # Skip per-IP rules for loopback/private-network clients (dev, health checks, proxies whose
+    # forwarded IP was not applied). Per-user rules always apply.
+    exempt-private-addresses: ${RATE_LIMIT_EXEMPT_PRIVATE:true}
+    max-keys: 200000
+    # Token bucket per key (IP or user id), per backend instance: refills steadily at
+    # limit / period-seconds and holds up to `burst` tokens (default: same as limit).
+    # Override a rule by setting limit AND period-seconds; add burst to allow larger spikes.
+    rules:
+      http-ip:          { limit: 600, period-seconds: 60 }   # all REST requests per IP
+      ws-connect-ip:    { limit: 900, period-seconds: 60 }   # new websocket sessions per IP
+      room-join-ip:     { limit: 30,  period-seconds: 60 }   # room-code guessing per IP
+      room-create:      { limit: 5,   period-seconds: 60 }   # per user
+      room-join:        { limit: 10,  period-seconds: 60 }
+      room-status:      { limit: 60,  period-seconds: 60 }
+      room-delete:      { limit: 10,  period-seconds: 60 }
+      whiteboard-state: { limit: 30,  period-seconds: 60 }
+      stomp-connect:    { limit: 30,  period-seconds: 60 }
+      stomp-subscribe:  { limit: 120, period-seconds: 60 }
+      draw:             { limit: 200, period-seconds: 1 }    # draw events per user per second
+  rabbitmq:
+    enabled: ${RABBITMQ_ENABLED:false}   # true = persist snapshots asynchronously via RabbitMQ
   redis:
     enabled: ${REDIS_ENABLED:true}
-    host: ${REDIS_HOST:}
-    port: ${REDIS_PORT:}
+    host: ${REDIS_HOST:localhost}
+    port: ${REDIS_PORT:6379}
     password: ${REDIS_PASSWORD:}
     channel: ${REDIS_CHANNEL:whiteboard-events}
     room-channel: ${REDIS_ROOM_CHANNEL:room-events}
+    dispatch-threads: ${REDIS_DISPATCH_THREADS:1}   # keep 1 in production (ordering); >1 is for diagnostics only
 
+# Quiet by default for production. For local debugging set e.g.
+# SECURITY_LOG_LEVEL=DEBUG APP_LOG_LEVEL=DEBUG JPA_SHOW_SQL=true
 logging:
   level:
-    org.springframework.security: DEBUG
+    org.springframework.security: ${SECURITY_LOG_LEVEL:INFO}
+    com._P_Doodle.Backend: ${APP_LOG_LEVEL:INFO}
