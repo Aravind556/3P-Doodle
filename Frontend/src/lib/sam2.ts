@@ -3,16 +3,25 @@ import type { MaskGrid } from './mask';
 /** A click on the photo, as fractions (0..1) of its width and height. */
 export interface ClickPoint { x: number; y: number; keep: boolean }
 
+/** A rectangle on the photo, in the same fractions. */
+export interface Box { left: number; top: number; right: number; bottom: number }
+
+/** One question to the model: clicks and/or a box that all describe the same object, and the mask to improve. */
+export interface Prompt { points: ClickPoint[]; box?: Box; previous?: MaskGrid }
+
+/** One of the model's three answers, with its own estimate (0..1) of how good it is. */
+export interface Candidate { mask: MaskGrid; score: number }
+
 export type Sam2Request =
     | { type: 'load' }
     | { type: 'encode'; id: number; image: ImageData }
-    | { type: 'segment'; id: number; points: ClickPoint[] };
+    | { type: 'segment'; id: number; prompt: Prompt };
 
 export type Sam2Response =
     | { type: 'progress'; loaded: number; total: number }
     | { type: 'ready'; device: 'webgpu' | 'wasm' }
     | { type: 'encoded'; id: number }
-    | { type: 'mask'; id: number; mask: MaskGrid }
+    | { type: 'masks'; id: number; candidates: Candidate[] }
     | { type: 'error'; id: number | null };
 
 /** Runs SAM2 in a web worker, so the page stays responsive while it thinks. */
@@ -37,10 +46,10 @@ export class Sam2 {
         await this.request((id) => ({ type: 'encode', id, image }));
     }
 
-    async segment(points: ClickPoint[]): Promise<MaskGrid> {
-        const response = await this.request((id) => ({ type: 'segment', id, points }));
-        if (response.type !== 'mask') throw new Error('Unexpected reply');
-        return response.mask;
+    async segment(prompt: Prompt): Promise<Candidate[]> {
+        const response = await this.request((id) => ({ type: 'segment', id, prompt }));
+        if (response.type !== 'masks') throw new Error('Unexpected reply');
+        return response.candidates;
     }
 
     dispose(): void {

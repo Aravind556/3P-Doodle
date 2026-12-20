@@ -16,15 +16,3 @@ export const HomeBackground = memo(() => {
         </>
     );
 });
-
-export const OptionBackground = memo(() => {
-    return (
-        <div
-            className="absolute inset-0 z-0 bg-cover bg-center bg-no-repeat bg-fixed pointer-events-none"
-            style={{
-                backgroundImage: "url('/assets/optional_page/bluebg.png')",
-                willChange: 'transform'
-            }}
-        />
-    );
-});

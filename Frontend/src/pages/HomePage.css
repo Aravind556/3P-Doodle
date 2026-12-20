@@ -81,34 +81,6 @@
     /* Optimization for animation */
 }
 
-.central-panel-text {
-    text-align: center;
-    color: var(--panel-text-color);
-    font-family: var(--font-handwritten);
-    user-select: none;
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-}
-
-.line-1 {
-    font-size: clamp(2rem, 8vw, 4.5rem);
-    line-height: 1;
-}
-
-.line-2 {
-    font-size: clamp(1rem, 4vw, 2rem);
-    opacity: 0.85;
-}
-
-.backend-status-hint {
-    margin-top: 2rem;
-    font-size: 0.8rem;
-    opacity: 0.5;
-    font-family: var(--font-ui);
-    color: var(--panel-text-color);
-}
-
 /* ========== BEAR CHARACTER ========== */
 .bear-character {
     position: absolute;
@@ -183,8 +155,7 @@
 
 /* ========== ROOM PAIRING STYLES ========== */
 .room-setup,
-.waiting-room,
-.paired-room {
+.waiting-room {
     text-align: center;
     color: var(--panel-text-color);
     font-family: var(--font-ui);
@@ -192,8 +163,7 @@
 }
 
 .room-setup h2,
-.waiting-room h2,
-.paired-room h2 {
+.waiting-room h2 {
     font-family: var(--font-handwritten);
     font-size: clamp(2rem, 5vw, 3rem);
     margin-bottom: 2rem;
@@ -208,8 +178,7 @@
 }
 
 .create-room-btn,
-.join-room-btn,
-.start-doodling-btn {
+.join-room-btn {
     padding: 1rem 2.5rem;
     font-size: 1.1rem;
     font-family: var(--font-ui);
@@ -234,22 +203,6 @@
 .create-room-btn:disabled {
     opacity: 0.6;
     cursor: not-allowed;
-}
-
-.divider {
-    font-family: var(--font-handwritten);
-    font-size: 1.2rem;
-    color: var(--panel-text-color);
-    opacity: 0.6;
-    margin: 0.5rem 0;
-}
-
-.join-room-section {
-    display: flex;
-    flex-direction: column;
-    gap: 1rem;
-    width: 100%;
-    max-width: 400px;
 }
 
 .room-code-input {
@@ -283,13 +236,6 @@
 .join-room-btn:disabled {
     opacity: 0.6;
     cursor: not-allowed;
-}
-
-.error-message {
-    color: #e74c3c;
-    font-size: 0.9rem;
-    margin-top: 1rem;
-    font-family: var(--font-ui);
 }
 
 .room-code-display {
@@ -368,23 +314,6 @@
     box-shadow: 0 6px 20px rgba(243, 156, 18, 0.4);
 }
 
-.partner-name {
-    font-size: 1.5rem;
-    color: var(--panel-text-color);
-    margin: 1.5rem 0;
-    font-family: var(--font-handwritten);
-}
-
-.start-doodling-btn {
-    background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
-    color: white;
-    margin-top: 1rem;
-}
-
-.start-doodling-btn:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 6px 20px rgba(56, 239, 125, 0.4);
-}
 /* ========== SAVED ROOMS ========== */
 .rooms-panel {
     max-height: 100%;

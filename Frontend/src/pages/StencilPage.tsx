@@ -4,10 +4,11 @@ import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
 import { canvasToBlob, paintMask, subjectRegion, WHOLE_PHOTO } from '../lib/mask';
-import type { MaskGrid } from '../lib/mask';
 import { Sam2 } from '../lib/sam2';
-import type { ClickPoint } from '../lib/sam2';
+import type { Box } from '../lib/sam2';
 import { saveStencil } from '../lib/savedStencils';
+import { addBox, addClick, extendClick, joined, removeBox, removeClick } from '../lib/selection';
+import type { Ask, SelectedObject, Selection } from '../lib/selection';
 import { requestSketch } from '../lib/sketch';
 import { setPendingStencil, toBoardStrokes, withDetail } from '../lib/stencil';
 import type { SketchResult } from '../lib/stencil';
@@ -17,9 +18,19 @@ import './StencilPage.css';
 const MAX_PHOTO_SIDE = 2048;   // kept in memory
 const MODEL_PHOTO_SIDE = 1024; // what SAM2 gets
 const MAX_SENT_SIDE = 1024;    // what the sketch endpoint gets (it works at this size anyway)
+const MIN_BOX_SIZE = 8;        // screen px; a shorter drag is a click
 const DEFAULT_DETAIL = 0.5;
 const MAX_DETAIL = 0.8;
 const SKETCH_CUTOFF = 0.2;     // low = all the lines; the Detail slider then hides the weak ones here
+
+type Mode = 'new' | 'extend' | 'remove';
+const MODES: { mode: Mode; label: string; title: string }[] = [
+    { mode: 'new', label: 'New object', title: 'Click or box another person or thing' },
+    { mode: 'extend', label: 'Add part', title: 'Click a part that is missing from the nearest selection' },
+    { mode: 'remove', label: 'Remove part', title: 'Click or box a part that should not be selected' },
+];
+
+interface Drag { startX: number; startY: number; box: Box | null; mode: Mode }
 
 type Result =
     | { kind: 'strokes'; sketch: SketchResult; photoUrl: string; mask: string }
@@ -37,9 +48,10 @@ export function StencilPage() {
     const [downloaded, setDownloaded] = useState(0);
     const [photo, setPhoto] = useState<HTMLCanvasElement | null>(null);
     const [prepared, setPrepared] = useState(false); // SAM2 has seen this photo
-    const [points, setPoints] = useState<ClickPoint[]>([]);
-    const [mask, setMask] = useState<MaskGrid | null>(null);
-    const [removing, setRemoving] = useState(false);
+    const [history, setHistory] = useState<Selection[]>([]); // one entry per change, for Undo
+    const [thinking, setThinking] = useState(false);
+    const [drag, setDrag] = useState<Drag | null>(null);
+    const [mode, setMode] = useState<Mode>('new');
     const [detail, setDetail] = useState(DEFAULT_DETAIL);
     const [sketching, setSketching] = useState(false);
     const [result, setResult] = useState<Result | null>(null);
@@ -48,7 +60,9 @@ export function StencilPage() {
     const photoCanvasRef = useRef<HTMLCanvasElement>(null);
     const resultCanvasRef = useRef<HTMLCanvasElement>(null);
     const latestPhoto = useRef(0);
-    const latestClick = useRef(0);
+    const historyRef = useRef<Selection[]>([]);
+    const changesRef = useRef<Promise<void>>(Promise.resolve());
+    const waitingRef = useRef(0);
     const requestRef = useRef<AbortController | null>(null);
 
     useEffect(() => {
@@ -60,6 +74,9 @@ export function StencilPage() {
     }, [loadAttempt]);
 
     useEffect(() => () => requestRef.current?.abort(), []);
+
+    const selection = history.at(-1);
+    const mask = useMemo(() => joined(selection ?? []), [selection]);
 
     // The photo, with everything outside the selection dimmed.
     useEffect(() => {
@@ -92,7 +109,6 @@ export function StencilPage() {
     const choosePhoto = async (file: File | undefined) => {
         if (!file) return;
         const turn = ++latestPhoto.current;
-        latestClick.current++;
         requestRef.current?.abort();
         let canvas: HTMLCanvasElement;
         try {
@@ -106,8 +122,9 @@ export function StencilPage() {
         if (turn !== latestPhoto.current) return;
         setPhoto(canvas);
         setPrepared(false);
-        setPoints([]);
-        setMask(null);
+        updateHistory([]);
+        setMode('new');
+        setDrag(null);
         setResult(null);
 
         const sam = samRef.current;
@@ -122,24 +139,60 @@ export function StencilPage() {
         }
     };
 
-    const select = async (next: ClickPoint[]) => {
-        const turn = ++latestClick.current;
-        setPoints(next);
-        // Without a point on the subject there is nothing to select.
-        if (!next.some((p) => p.keep)) { setMask(null); return; }
-        try {
-            const found = await samRef.current!.segment(next);
-            if (turn === latestClick.current) setMask(found);
-        } catch {
-            if (turn === latestClick.current) toast.show('error', "The selection didn't work. Please try again.");
-        }
+    const updateHistory = (next: Selection[]) => {
+        historyRef.current = next;
+        setHistory(next);
     };
 
-    const handlePhotoClick = (e: React.PointerEvent<HTMLDivElement>) => {
+    /** Runs one change after the other, because each builds on the selection the previous one left. */
+    const change = (edit: (selection: Selection, ask: Ask) => Promise<Selection>) => {
+        const turn = latestPhoto.current;
+        waitingRef.current++;
+        setThinking(true);
+        changesRef.current = changesRef.current.then(async () => {
+            try {
+                if (turn !== latestPhoto.current) return;
+                const before = historyRef.current.at(-1) ?? [];
+                const after = await edit(before, (prompt) => samRef.current!.segment(prompt));
+                if (turn === latestPhoto.current && after !== before) updateHistory([...historyRef.current, after]);
+            } catch {
+                if (turn === latestPhoto.current) toast.show('error', "The selection didn't work. Please try again.");
+            } finally {
+                if (--waitingRef.current === 0) setThinking(false);
+            }
+        });
+    };
+
+    const dropObject = (object: SelectedObject) => change(async (s) => s.filter((o) => o !== object));
+
+    const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
         if (!prepared || sketching || (e.button !== 0 && e.button !== 2)) return;
-        const box = e.currentTarget.getBoundingClientRect();
-        const keep = !(removing || e.button === 2 || e.shiftKey);
-        void select([...points, { x: (e.clientX - box.left) / box.width, y: (e.clientY - box.top) / box.height, keep }]);
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setDrag({ startX: e.clientX, startY: e.clientY, box: null, mode: !mask ? 'new' : e.button === 2 || e.shiftKey ? 'remove' : mode });
+    };
+
+    const moveDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (!drag || (!drag.box && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < MIN_BOX_SIZE)) return;
+        const photoBox = e.currentTarget.getBoundingClientRect();
+        const x = (v: number) => Math.min(1, Math.max(0, (v - photoBox.left) / photoBox.width));
+        const y = (v: number) => Math.min(1, Math.max(0, (v - photoBox.top) / photoBox.height));
+        setDrag({ ...drag, box: {
+            left: x(Math.min(drag.startX, e.clientX)), right: x(Math.max(drag.startX, e.clientX)),
+            top: y(Math.min(drag.startY, e.clientY)), bottom: y(Math.max(drag.startY, e.clientY)),
+        } });
+    };
+
+    const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+        if (!drag) return;
+        setDrag(null);
+        const { box, mode: used } = drag;
+        if (box) {
+            change((s, ask) => (used === 'remove' ? removeBox : addBox)(s, box, ask));
+            return;
+        }
+        const photoBox = e.currentTarget.getBoundingClientRect();
+        const at = { x: (drag.startX - photoBox.left) / photoBox.width, y: (drag.startY - photoBox.top) / photoBox.height, keep: used !== 'remove' };
+        change((s, ask) => ({ new: addClick, extend: extendClick, remove: removeClick })[used](s, at, ask));
     };
 
     const makeSketch = async () => {
@@ -194,7 +247,10 @@ export function StencilPage() {
     } else if (photo && !prepared) {
         status = 'Looking at your photo…';
     } else if (photo) {
-        status = mask ? 'Click to add more, or remove parts you don’t want.' : 'Click on what you want to draw.';
+        status = !mask ? 'Click each person or thing you want to draw, or drag a box around it.'
+            : mode === 'remove' ? 'Click a part that should go, or × to drop everything that belongs to it.'
+            : mode === 'extend' ? 'Click the part that is missing. Two or three clicks may be needed.'
+            : 'Click or box another one to add it. To correct a selection, use Add part or Remove part.';
     } else {
         status = 'Choose a photo to start.';
     }
@@ -219,11 +275,10 @@ export function StencilPage() {
             <main className="stencil-stage">
                 {!photo && filePicker('Choose a photo', 'stencil-drop')}
                 {photo && !result && (
-                    <div className={`stencil-photo-box ${prepared ? 'is-ready' : ''}`} onPointerDown={handlePhotoClick} onContextMenu={(e) => e.preventDefault()}>
+                    <div className={`stencil-photo-box ${prepared && !thinking ? 'is-ready' : ''}`} onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={() => setDrag(null)} onContextMenu={(e) => e.preventDefault()}>
                         <canvas ref={photoCanvasRef} />
-                        {points.map((p, i) => (
-                            <span key={i} className={`stencil-point ${p.keep ? 'keep' : 'remove'}`} style={{ left: `${p.x * 100}%`, top: `${p.y * 100}%` }} />
-                        ))}
+                        {selection?.map((object, i) => <ObjectMarks key={i} object={object} onDrop={mode === 'remove' ? () => dropObject(object) : undefined} />)}
+                        {drag?.box && <span className={`stencil-drag-box ${drag.mode === 'remove' ? 'remove' : ''}`} style={placed(drag.box)} />}
                     </div>
                 )}
                 {result?.kind === 'strokes' && <canvas ref={resultCanvasRef} className="stencil-result" />}
@@ -233,12 +288,13 @@ export function StencilPage() {
             {photo && !result && (
                 <footer className="stencil-actions">
                     <div className="stencil-modes" role="group" aria-label="What a click does">
-                        <button className="stencil-button" aria-pressed={!removing} onClick={() => setRemoving(false)}>Add</button>
-                        <button className="stencil-button" aria-pressed={removing} disabled={!mask} onClick={() => setRemoving(true)}>Remove</button>
+                        {MODES.map((m) => (
+                            <button key={m.mode} className="stencil-button" title={m.title} aria-pressed={mode === m.mode} disabled={m.mode !== 'new' && !mask} onClick={() => setMode(m.mode)}>{m.label}</button>
+                        ))}
                     </div>
-                    <button className="stencil-button" disabled={points.length === 0 || sketching} onClick={() => void select(points.slice(0, -1))}>Undo</button>
-                    <button className="stencil-button" disabled={points.length === 0 || sketching} onClick={() => { setRemoving(false); void select([]); }}>Reset</button>
-                    <button className="stencil-button primary" disabled={!mask || sketching} onClick={() => void makeSketch()}>{sketching ? 'Creating…' : 'Create stencil'}</button>
+                    <button className="stencil-button" disabled={history.length === 0 || sketching || thinking} onClick={() => updateHistory(history.slice(0, -1))}>Undo</button>
+                    <button className="stencil-button" disabled={history.length === 0 || sketching || thinking} onClick={() => { setMode('new'); updateHistory([]); }}>Reset</button>
+                    <button className="stencil-button primary" disabled={!mask || sketching || thinking} onClick={() => void makeSketch()}>{sketching ? 'Creating…' : 'Create stencil'}</button>
                 </footer>
             )}
             {result && (
@@ -261,6 +317,27 @@ export function StencilPage() {
         </div>
     );
 }
+
+/** The clicks that made one object. While removing, its first mark is a button that drops the object. */
+function ObjectMarks({ object, onDrop }: { object: SelectedObject; onDrop?: () => void }) {
+    const { points, box } = object.prompt;
+    const first = points.find((p) => p.keep) ?? { x: (box!.left + box!.right) / 2, y: (box!.top + box!.bottom) / 2 };
+    return (
+        <>
+            {points.filter((p) => p !== first || !onDrop).map((p, i) => (
+                <span key={i} className={`stencil-point ${p.keep ? 'keep' : 'remove'}`} style={{ left: `${p.x * 100}%`, top: `${p.y * 100}%` }} />
+            ))}
+            {onDrop && (
+                <button className="stencil-drop-object" title="Remove all of this" aria-label="Remove all of this" style={{ left: `${first.x * 100}%`, top: `${first.y * 100}%` }}
+                    onPointerDown={(e) => e.stopPropagation()} onClick={onDrop}>×</button>
+            )}
+        </>
+    );
+}
+
+const placed = (box: Box) => ({
+    left: `${box.left * 100}%`, top: `${box.top * 100}%`, width: `${(box.right - box.left) * 100}%`, height: `${(box.bottom - box.top) * 100}%`,
+});
 
 /** Copies part of an image to a new canvas whose long side is at most `maxSide`. */
 function scaled(source: CanvasImageSource, x: number, y: number, width: number, height: number, maxSide: number): HTMLCanvasElement {

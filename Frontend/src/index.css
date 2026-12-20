@@ -37,15 +37,6 @@ body {
   justify-content: center;
 }
 
-/* 3D Perspective Utilities */
-.perspective-1200 {
-  perspective: 1200px;
-}
-
-.preserve-3d {
-  transform-style: preserve-3d;
-}
-
 /* Reduced motion support */
 @media (prefers-reduced-motion: reduce) {
 

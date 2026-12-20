@@ -4,8 +4,6 @@ export type DrawEventType = 'START' | 'MOVE' | 'END' | 'CLEAR' | 'UNDO' | 'SNAPS
 export type DrawTool = 'pen' | 'eraser' | 'rectangle' | 'diamond' | 'ellipse' | 'arrow' | 'line';
 /** Tools shown in the toolbar; `hand` only moves the view and never sends events. */
 export type UiTool = DrawTool | 'hand';
-/** Kept for existing imports. */
-export type Tool = DrawTool;
 
 export const SHAPE_TOOLS: ReadonlySet<DrawTool> = new Set(['rectangle', 'diamond', 'ellipse', 'arrow', 'line']);
 

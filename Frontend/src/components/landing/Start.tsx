@@ -25,8 +25,8 @@ export function Start({ onStart }: StartProps) {
                 // Otherwise, start the OAuth flow
                 await login();
             }
-        } catch (err: any) {
-            console.error('Action failed:', err.message);
+        } catch (err) {
+            console.error('Action failed:', err);
             alert('Action failed');
         }
     };
