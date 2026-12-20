@@ -1,8 +1,8 @@
 import { ApiError } from './api';
 import type { SketchResult } from './stencil';
 
-/** Full URL of the endpoint that turns photo + mask into lines. */
-const SKETCH_URL = (import.meta.env.VITE_SKETCH_API_URL as string | undefined) || 'http://localhost:8000/sketch';
+/** Base URL of the sketch server. A trailing slash or an already included /sketch is fine too. */
+const SKETCH_URL = ((import.meta.env.VITE_SKETCH_API_URL as string | undefined) || 'http://localhost:8000').replace(/(\/sketch)?\/*$/, '');
 
 export type SketchResponse = { kind: 'strokes'; sketch: SketchResult } | { kind: 'image'; image: Blob };
 
@@ -14,7 +14,7 @@ export async function requestSketch(photo: Blob, mask: Blob, cutoff: number, sig
     const form = new FormData();
     form.append('photo', photo, 'photo.jpg');
     form.append('mask', mask, 'mask.png');
-    const url = new URL(SKETCH_URL, window.location.href);
+    const url = new URL(`${SKETCH_URL}/sketch`, window.location.href);
     url.searchParams.set('cutoff', String(cutoff));
 
     let res: Response;

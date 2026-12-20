@@ -192,7 +192,7 @@ flowchart LR
    VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
    VITE_API_URL=http://localhost:8080
    # Sketch-Engine endpoint for stencils (its ALLOWED_ORIGINS must include this site)
-   VITE_SKETCH_API_URL=http://localhost:8000/sketch
+   VITE_SKETCH_API_URL=http://localhost:8000
    ```
 
 3. In your Supabase Dashboard under Authentication -> URL Configuration:
