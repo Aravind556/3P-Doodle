@@ -1,4 +1,4 @@
-package com._P_Doodle.Backend.Security;
+package com._P_Doodle.Backend.Security.RateLimit;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Binder;

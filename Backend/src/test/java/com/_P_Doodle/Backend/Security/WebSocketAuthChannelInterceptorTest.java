@@ -1,5 +1,8 @@
 package com._P_Doodle.Backend.Security;
 
+import com._P_Doodle.Backend.Security.RateLimit.RateLimitProperties;
+import com._P_Doodle.Backend.Security.RateLimit.RateLimitService;
+
 import com._P_Doodle.Backend.Service.ClientErrorNotifier;
 import com._P_Doodle.Backend.Service.RoomPresenceTracker;
 import com._P_Doodle.Backend.Service.WhiteboardStateService;

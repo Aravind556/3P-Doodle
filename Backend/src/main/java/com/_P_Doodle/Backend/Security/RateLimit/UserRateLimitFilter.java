@@ -1,4 +1,4 @@
-package com._P_Doodle.Backend.Security;
+package com._P_Doodle.Backend.Security.RateLimit;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -49,12 +49,19 @@ public class UserRateLimitFilter extends OncePerRequestFilter {
             case "POST /room/join": return RateLimitRules.ROOM_JOIN;
             case "GET /room/list": return RateLimitRules.ROOM_STATUS;
             case "GET /whiteboard/state": return RateLimitRules.WHITEBOARD_STATE;
+            case "GET /stencils": return RateLimitRules.STENCIL_READ;
+            case "POST /stencils": return RateLimitRules.STENCIL_SAVE;
             default: break;
         }
         // /room/{code}
         if (path.startsWith("/room/") && path.indexOf('/', "/room/".length()) < 0) {
             if ("GET".equals(method)) return RateLimitRules.ROOM_STATUS;
             if ("DELETE".equals(method)) return RateLimitRules.ROOM_DELETE;
+        }
+        // /stencils/{id}
+        if (path.startsWith("/stencils/")) {
+            if ("GET".equals(method)) return RateLimitRules.STENCIL_READ;
+            if ("DELETE".equals(method)) return RateLimitRules.STENCIL_DELETE;
         }
         return null;
     }

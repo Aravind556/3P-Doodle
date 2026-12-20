@@ -11,10 +11,14 @@ public class DrawEvent {
     private Integer thickness;
     private String tool; // "pen" or "eraser"
     private String strokeId;
-    private String eventType; // "START", "MOVE", "END", "CLEAR", "UNDO"
+    private String eventType; // see DrawEventType
     private List<StrokeSnapshot> strokes;
     private List<StrokePoint> points;
     private Long version;
+    /** STROKES: the stencil the batch belongs to. UNDO: remove this whole stencil. */
+    private String stencilId;
+    /** STROKES: true on the stencil's final batch, which is when the board is saved. */
+    private Boolean last;
 
     // Constructors
     public DrawEvent() {}
@@ -130,5 +134,21 @@ public class DrawEvent {
 
     public void setVersion(Long version) {
         this.version = version;
+    }
+
+    public String getStencilId() {
+        return stencilId;
+    }
+
+    public void setStencilId(String stencilId) {
+        this.stencilId = stencilId;
+    }
+
+    public Boolean getLast() {
+        return last;
+    }
+
+    public void setLast(Boolean last) {
+        this.last = last;
     }
 }

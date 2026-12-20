@@ -1,7 +1,7 @@
 package com._P_Doodle.Backend;
 
 import com._P_Doodle.Backend.Config.RedisProperties;
-import com._P_Doodle.Backend.Security.RateLimitProperties;
+import com._P_Doodle.Backend.Security.RateLimit.RateLimitProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;

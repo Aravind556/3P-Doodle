@@ -1,4 +1,4 @@
-package com._P_Doodle.Backend.Security;
+package com._P_Doodle.Backend.Security.RateLimit;
 
 import io.github.bucket4j.Bandwidth;
 import io.github.bucket4j.Bucket;

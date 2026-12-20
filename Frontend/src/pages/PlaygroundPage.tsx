@@ -7,17 +7,22 @@ import { useToast } from '../components/Toast';
 import { ApiError, apiRequest, API_URL } from '../lib/api';
 import { createStompClient, parseStompError, subscribeToErrors } from '../lib/realtime';
 import type { RoomStatusEvent, RoomSummary } from '../lib/room';
+import { BoardLayer } from '../lib/boardLayer';
+import type { View } from '../lib/boardLayer';
+import { getPendingStencil, newStencilId, setPendingStencil, stencilIdOf, toBoardStrokes } from '../lib/stencil';
+import type { PendingStencil, Rect, SketchResult } from '../lib/stencil';
+import { StencilSender } from '../lib/stencilSender';
+import type { SyncProgress } from '../lib/stencilSender';
 import { constrainShapePoint, drawStroke } from '../lib/strokeRenderer';
 import { isShapeTool, MAX_POINTS_PER_EVENT } from '../lib/whiteboard';
 import type { DrawEvent, DrawTool, Point, StrokeSnapshot, UiTool, WhiteboardStateResponse } from '../lib/whiteboard';
 import {
     ArrowIcon, BackIcon, DiamondIcon, EllipseIcon, EraserIcon, FitIcon, HandIcon, LineIcon, MenuIcon,
-    MinusIcon, PenIcon, PlusIcon, RectangleIcon, RedoIcon, TrashIcon, UndoIcon,
+    MinusIcon, PenIcon, PlusIcon, RectangleIcon, RedoIcon, StencilIcon, TrashIcon, UndoIcon,
 } from '../components/whiteboard/icons';
+import { StencilOverlay } from '../components/whiteboard/StencilOverlay';
+import { StencilPanel } from '../components/whiteboard/StencilPanel';
 import './PlaygroundPage.css';
-
-/** View transform: screen = world * zoom + (x, y). Strokes are stored in world coordinates. */
-interface View { x: number; y: number; zoom: number }
 
 type Interaction =
     | { kind: 'none' }
@@ -70,13 +75,23 @@ export function PlaygroundPage() {
     const [canUndoRedo, setCanUndoRedo] = useState({ undo: false, redo: false });
     const [panning, setPanning] = useState(false);
 
+    // A stencil that still has to be placed (from /stencil or the saved ones), and the view it is shown in.
+    const [placing, setPlacing] = useState<PendingStencil | null>(() => getPendingStencil(requestedRoom));
+    const [placingView, setPlacingView] = useState<View>({ x: 0, y: 0, zoom: 1 });
+    const [stencilsOpen, setStencilsOpen] = useState(false);
+    const [sync, setSync] = useState<SyncProgress | null>(null);
+    const senderRef = useRef<StencilSender | null>(null);
+
+    const layerRef = useRef<BoardLayer | null>(null);
+    const frameRef = useRef(0);
     const viewRef = useRef<View>({ x: 0, y: 0, zoom: 1 });
     const interactionRef = useRef<Interaction>({ kind: 'none' });
     const spaceHeldRef = useRef(false);
     const currentStrokeId = useRef<string>('');
     const activeStrokesRef = useRef<Map<string, StrokeSnapshot>>(new Map());
     const strokesRef = useRef<StrokeSnapshot[]>([]);
-    const redoStackRef = useRef<StrokeSnapshot[]>([]);
+    const redoStackRef = useRef<StrokeSnapshot[][]>([]); // one entry per undo: a stroke or a whole stencil
+    const arrivedWhileLoadingRef = useRef<Set<string> | null>(null);
     const lastVersionRef = useRef<number>(0);
     const moveBufferRef = useRef<Point[]>([]);
     const flushTimerRef = useRef<number | null>(null);
@@ -96,24 +111,34 @@ export function PlaygroundPage() {
 
     // ---------- rendering ----------
 
+    /** Repaints at the next frame, however many changes ask for it until then. */
     const redrawCanvas = useCallback(() => {
-        const canvas = canvasRef.current;
-        const ctx = ctxRef.current;
-        if (!canvas || !ctx) return;
-        const dpr = window.devicePixelRatio || 1;
-        const { x, y, zoom } = viewRef.current;
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * x, dpr * y);
-        strokesRef.current.forEach((stroke) => drawStroke(ctx, stroke));
-        activeStrokesRef.current.forEach((stroke) => drawStroke(ctx, stroke));
+        if (frameRef.current) return;
+        frameRef.current = requestAnimationFrame(() => {
+            frameRef.current = 0;
+            const ctx = ctxRef.current;
+            if (!ctx || !layerRef.current) return;
+            layerRef.current.paint(ctx, strokesRef.current, viewRef.current, window.devicePixelRatio || 1);
+            activeStrokesRef.current.forEach((stroke) => drawStroke(ctx, stroke));
+        });
     }, []);
+
+    useEffect(() => {
+        const layer = new BoardLayer(redrawCanvas);
+        layerRef.current = layer;
+        return () => {
+            layer.dispose();
+            cancelAnimationFrame(frameRef.current);
+            frameRef.current = 0;
+        };
+    }, [redrawCanvas]);
 
     const setView = useCallback((next: View) => {
         viewRef.current = next;
         setZoomPercent(Math.round(next.zoom * 100));
+        if (placing) setPlacingView(next);
         redrawCanvas();
-    }, [redrawCanvas]);
+    }, [placing, redrawCanvas]);
 
     /** Zoom to `zoom`, keeping the world point under screen point (sx, sy) fixed. */
     const zoomAt = useCallback((zoom: number, sx: number, sy: number) => {
@@ -141,8 +166,10 @@ export function PlaygroundPage() {
         refreshUndoRedo();
     }, [redrawCanvas, refreshUndoRedo]);
 
-    const applyUndo = useCallback((strokeId?: string, authorUserId?: string) => {
-        if (strokeId) {
+    const applyUndo = useCallback((strokeId?: string, authorUserId?: string, stencilId?: string) => {
+        if (stencilId) {
+            strokesRef.current = strokesRef.current.filter((s) => s.userId !== authorUserId || stencilIdOf(s.strokeId) !== stencilId);
+        } else if (strokeId) {
             strokesRef.current = strokesRef.current.filter((s) => s.strokeId !== strokeId || (authorUserId && s.userId !== authorUserId));
             activeStrokesRef.current.delete(strokeId);
         } else {
@@ -160,6 +187,8 @@ export function PlaygroundPage() {
     const loadWhiteboardState = useCallback(async (roomCodeValue: string) => {
         if (!session) return;
         let data: WhiteboardStateResponse;
+        const arrived = new Set<string>();
+        arrivedWhileLoadingRef.current = arrived;
         try {
             data = await apiRequest<WhiteboardStateResponse>(
                 `/whiteboard/state?roomCode=${encodeURIComponent(roomCodeValue)}`, { token: session.access_token });
@@ -167,7 +196,16 @@ export function PlaygroundPage() {
             toast.showError(e); // board stays as is; reconnecting reloads it
             return;
         }
-        strokesRef.current = data.strokes || [];
+        // The answer can miss stencil strokes that arrived after the server prepared it, and our own
+        // that are still being sent.
+        const strokes = data.strokes || [];
+        const known = new Set(strokes.map((s) => s.strokeId));
+        const missing = [...strokesRef.current.filter((s) => arrived.has(s.strokeId)), ...(senderRef.current?.unconfirmedStrokes() ?? [])];
+        for (const s of missing) {
+            if (!known.has(s.strokeId)) { known.add(s.strokeId); strokes.push(s); }
+        }
+        arrivedWhileLoadingRef.current = null;
+        strokesRef.current = strokes;
         activeStrokesRef.current.clear();
         lastVersionRef.current = data.version || 0;
         redrawCanvas();
@@ -184,8 +222,27 @@ export function PlaygroundPage() {
         }
         if (event.version) lastVersionRef.current = event.version;
 
-        if (eventType === 'CLEAR') { applyClear(); return; }
-        if (eventType === 'UNDO') { applyUndo(strokeId, event.userId); return; }
+        if (eventType === 'CLEAR') {
+            if (event.userId !== userId) senderRef.current?.cancelAll();
+            applyClear();
+            return;
+        }
+        if (eventType === 'UNDO') { applyUndo(strokeId, event.userId, event.stencilId); return; }
+        if (eventType === 'STROKES') {
+            const batch = event.strokes ?? [];
+            if (event.userId === userId) { // own echo: already drawn locally, but now known to be delivered
+                if (event.stencilId) senderRef.current?.confirm(event.stencilId, batch[0]?.strokeId);
+                return;
+            }
+            const known = new Set(strokesRef.current.map((s) => s.strokeId));
+            for (const s of batch) {
+                if (known.has(s.strokeId)) continue;
+                strokesRef.current.push(s);
+                arrivedWhileLoadingRef.current?.add(s.strokeId);
+            }
+            redrawCanvas();
+            return;
+        }
         if (!strokeId || !c || !t || !tl) return;
 
         if (eventType === 'START') {
@@ -276,6 +333,60 @@ export function PlaygroundPage() {
         sendDrawEvent({ ...strokeMeta(s), points: [end], x: end.x, y: end.y, eventType: 'END' });
     }, [sendDrawEvent, strokeMeta]);
 
+    // ---------- stencils ----------
+
+    useEffect(() => {
+        const sender = new StencilSender({
+            send: ({ stencilId, strokes, last }) => {
+                if (!stompClientRef.current?.connected || !roomCode) return false;
+                // The server fills in the author, so leave it out of every stroke.
+                const compact = strokes.map((s) => ({ ...s, userId: undefined }));
+                sendDrawEvent({ eventType: 'STROKES', stencilId, last, strokes: compact as unknown as StrokeSnapshot[] });
+                return true;
+            },
+            onProgress: setSync,
+            onFailed: (stencilId) => {
+                applyUndo(undefined, userId, stencilId);
+                sendDrawEvent({ eventType: 'UNDO', stencilId });
+                toast.show('error', "The stencil couldn't be shared with the room, so it was removed. Please try again.");
+            },
+        });
+        senderRef.current = sender;
+        return () => { sender.pause(); sender.cancelAll(); };
+    }, [applyUndo, roomCode, sendDrawEvent, toast, userId]);
+
+    const closeOverlay = useCallback(() => {
+        setPendingStencil(null);
+        setPlacing(null);
+    }, []);
+
+    const chooseSaved = useCallback((sketch: SketchResult) => {
+        setStencilsOpen(false);
+        setPlacingView(viewRef.current);
+        setPlacing({ roomCode, sketch, photoUrl: null });
+    }, [roomCode]);
+
+    const placeStencil = useCallback((rect: Rect) => {
+        if (!placing) return;
+        const stencilId = newStencilId();
+        const strokes = toBoardStrokes(placing.sketch, rect, stencilId, userId);
+        strokesRef.current.push(...strokes);
+        redoStackRef.current = [];
+        redrawCanvas();
+        refreshUndoRedo();
+        senderRef.current?.add(stencilId, strokes);
+        closeOverlay();
+    }, [closeOverlay, placing, redrawCanvas, refreshUndoRedo, userId]);
+
+    // Leaving now would lose the part of the stencil that was not sent yet.
+    const syncing = sync !== null;
+    useEffect(() => {
+        if (!syncing) return;
+        const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+        window.addEventListener('beforeunload', warn);
+        return () => window.removeEventListener('beforeunload', warn);
+    }, [syncing]);
+
     // ---------- pointer input ----------
 
     const toWorld = useCallback((e: { clientX: number; clientY: number }): Point => {
@@ -298,9 +409,10 @@ export function PlaygroundPage() {
 
     const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
         setMenuOpen(false);
+        setStencilsOpen(false);
         e.currentTarget.setPointerCapture(e.pointerId);
         const v = viewRef.current;
-        if (e.button === 1 || tool === 'hand' || spaceHeldRef.current) {
+        if (e.button === 1 || tool === 'hand' || spaceHeldRef.current || placing) {
             interactionRef.current = { kind: 'pan', startX: e.clientX, startY: e.clientY, viewX: v.x, viewY: v.y };
             setPanning(true);
             return;
@@ -382,29 +494,43 @@ export function PlaygroundPage() {
     // ---------- undo / redo / clear ----------
 
     const undo = useCallback(() => {
-        for (let i = strokesRef.current.length - 1; i >= 0; i--) {
-            const s = strokesRef.current[i];
-            if (s.userId === userId) {
-                strokesRef.current.splice(i, 1);
-                redoStackRef.current.push(s);
-                redrawCanvas();
-                sendDrawEvent({ eventType: 'UNDO', strokeId: s.strokeId });
-                refreshUndoRedo();
-                return;
-            }
+        const latest = strokesRef.current.slice().reverse().find((s) => s.userId === userId);
+        if (!latest) return;
+        const stencilId = stencilIdOf(latest.strokeId);
+        if (stencilId) {
+            const isPart = (s: StrokeSnapshot) => s.userId === userId && stencilIdOf(s.strokeId) === stencilId;
+            redoStackRef.current.push(strokesRef.current.filter(isPart));
+            strokesRef.current = strokesRef.current.filter((s) => !isPart(s));
+            senderRef.current?.cancel(stencilId);
+            sendDrawEvent({ eventType: 'UNDO', stencilId });
+        } else {
+            redoStackRef.current.push([latest]);
+            strokesRef.current = strokesRef.current.filter((s) => s !== latest);
+            sendDrawEvent({ eventType: 'UNDO', strokeId: latest.strokeId });
         }
+        redrawCanvas();
+        refreshUndoRedo();
     }, [redrawCanvas, refreshUndoRedo, sendDrawEvent, userId]);
 
     const redo = useCallback(() => {
-        const s = redoStackRef.current.pop();
-        if (!s) return;
-        strokesRef.current.push(s);
+        const group = redoStackRef.current.pop();
+        if (!group) return;
+        if (stencilIdOf(group[0].strokeId)) {
+            // A new id, so late answers about the first copy cannot be mistaken for this one.
+            const stencilId = newStencilId();
+            const strokes = group.map((s, i) => ({ ...s, strokeId: `${stencilId}:${i}` }));
+            strokesRef.current.push(...strokes);
+            senderRef.current?.add(stencilId, strokes);
+        } else {
+            strokesRef.current.push(...group);
+            group.forEach(sendWholeStroke);
+        }
         redrawCanvas();
-        sendWholeStroke(s);
         refreshUndoRedo();
     }, [redrawCanvas, refreshUndoRedo, sendWholeStroke]);
 
     const clearCanvas = () => {
+        senderRef.current?.cancelAll();
         applyClear();
         sendDrawEvent({ eventType: 'CLEAR' });
         setConfirmClear(false);
@@ -413,25 +539,28 @@ export function PlaygroundPage() {
 
     // ---------- wheel: scroll pans, Ctrl/Cmd + scroll (or pinch) zooms ----------
 
+    const handleWheel = useCallback((e: WheelEvent) => {
+        e.preventDefault();
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        if (e.ctrlKey || e.metaKey) {
+            const delta = Math.max(-50, Math.min(50, e.deltaY));
+            zoomAt(viewRef.current.zoom * Math.exp(-delta * 0.01), e.clientX - rect.left, e.clientY - rect.top);
+        } else {
+            const dx = e.shiftKey && e.deltaX === 0 ? e.deltaY : e.deltaX;
+            const dy = e.shiftKey && e.deltaX === 0 ? 0 : e.deltaY;
+            const v = viewRef.current;
+            setView({ ...v, x: v.x - dx, y: v.y - dy });
+        }
+    }, [setView, zoomAt]);
+
     useEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) return;
-        const onWheel = (e: WheelEvent) => {
-            e.preventDefault();
-            const rect = canvas.getBoundingClientRect();
-            if (e.ctrlKey || e.metaKey) {
-                const delta = Math.max(-50, Math.min(50, e.deltaY));
-                zoomAt(viewRef.current.zoom * Math.exp(-delta * 0.01), e.clientX - rect.left, e.clientY - rect.top);
-            } else {
-                const dx = e.shiftKey && e.deltaX === 0 ? e.deltaY : e.deltaX;
-                const dy = e.shiftKey && e.deltaX === 0 ? 0 : e.deltaY;
-                const v = viewRef.current;
-                setView({ ...v, x: v.x - dx, y: v.y - dy });
-            }
-        };
-        canvas.addEventListener('wheel', onWheel, { passive: false });
-        return () => canvas.removeEventListener('wheel', onWheel);
-    }, [setView, zoomAt]);
+        canvas.addEventListener('wheel', handleWheel, { passive: false });
+        return () => canvas.removeEventListener('wheel', handleWheel);
+    }, [handleWheel]);
 
     // ---------- keyboard shortcuts ----------
 
@@ -445,13 +574,15 @@ export function PlaygroundPage() {
             const mod = e.ctrlKey || e.metaKey;
             const key = e.key.toLowerCase();
             if (e.key === ' ') { spaceHeldRef.current = true; e.preventDefault(); return; }
+            if (placing && !(mod && ['=', '+', '-', '0'].includes(key))) return; // the overlay handles Enter and Esc
             if (mod && key === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
             if (mod && key === 'y') { e.preventDefault(); redo(); return; }
             if (mod && (key === '=' || key === '+')) { e.preventDefault(); zoomFromCenter(1.2); return; }
             if (mod && key === '-') { e.preventDefault(); zoomFromCenter(1 / 1.2); return; }
             if (mod && key === '0') { e.preventDefault(); resetView(); return; }
             if (!mod && !e.altKey && keyToTool.has(key)) { setTool(keyToTool.get(key)!); return; }
-            if (e.key === 'Escape') { setMenuOpen(false); setConfirmClear(false); }
+            if (!mod && !e.altKey && (key === 's' || key === '9')) { setStencilsOpen((o) => !o); return; }
+            if (e.key === 'Escape') { setMenuOpen(false); setConfirmClear(false); setStencilsOpen(false); }
         };
         const onKeyUp = (e: KeyboardEvent) => { if (e.key === ' ') spaceHeldRef.current = false; };
         window.addEventListener('keydown', onKeyDown);
@@ -460,7 +591,7 @@ export function PlaygroundPage() {
             window.removeEventListener('keydown', onKeyDown);
             window.removeEventListener('keyup', onKeyUp);
         };
-    }, [redo, resetView, undo, zoomFromCenter]);
+    }, [placing, redo, resetView, undo, zoomFromCenter]);
 
     // ---------- room, canvas size, realtime connection ----------
 
@@ -505,7 +636,10 @@ export function PlaygroundPage() {
         client.onConnect = async () => {
             setConnected(true);
             // Server-side problems with this user's actions (rate limit, rejected stroke) arrive here.
-            subscribeToErrors(client, (err) => toast.show('error', err.message));
+            subscribeToErrors(client, (err) => {
+                if (err.code === 'RATE_LIMITED') senderRef.current?.slowDown();
+                toast.show('error', err.message);
+            });
             subscriptionRef.current = client.subscribe(`/topic/draw/${roomCode}`, (message) => {
                 handleIncomingDrawEvent(JSON.parse(message.body) as DrawEvent);
             });
@@ -519,6 +653,7 @@ export function PlaygroundPage() {
                 }
             });
             await loadWhiteboardState(roomCode);
+            if (client.connected) senderRef.current?.resume();
         };
         client.onStompError = (frame) => {
             setConnected(false);
@@ -529,7 +664,10 @@ export function PlaygroundPage() {
                 navigate('/Home');
             }
         };
-        client.onWebSocketClose = () => setConnected(false);
+        client.onWebSocketClose = () => {
+            setConnected(false);
+            senderRef.current?.pause();
+        };
         client.activate();
         stompClientRef.current = client;
         return () => {
@@ -542,8 +680,8 @@ export function PlaygroundPage() {
 
     // ---------- UI ----------
 
-    const cursor = panning ? 'grabbing' : tool === 'hand' ? 'grab' : 'crosshair';
-    const showProperties = tool !== 'hand';
+    const cursor = panning ? 'grabbing' : tool === 'hand' || placing ? 'grab' : 'crosshair';
+    const showProperties = tool !== 'hand' && !placing;
 
     return (
         <div className="wb-root">
@@ -558,6 +696,13 @@ export function PlaygroundPage() {
                 onContextMenu={(e) => e.preventDefault()}
             />
 
+            {placing && (
+                <StencilOverlay stencil={placing} view={placingView} canPlace={connected} onPlace={placeStencil} onCancel={closeOverlay} onWheel={handleWheel} />
+            )}
+            {sync && (
+                <div className="wb-island stencil-sync" role="status">Sharing stencil… {sync.sent}/{sync.total}</div>
+            )}
+
             {/* top-left: menu */}
             <div className="wb-top-left">
                 <button className="wb-island wb-icon-btn" title="Menu" aria-label="Menu" onClick={() => { setMenuOpen((o) => !o); setConfirmClear(false); }}>
@@ -565,8 +710,8 @@ export function PlaygroundPage() {
                 </button>
                 {menuOpen && (
                     <div className="wb-island wb-menu" role="menu">
-                        <button className="wb-menu-item" onClick={() => navigate(roomCode ? `/options?room=${roomCode}` : '/Home')}><BackIcon /> Back</button>
-                        <button className="wb-menu-item" onClick={() => navigate('/Home')}><BackIcon /> My rooms</button>
+                        <button className="wb-menu-item" disabled={syncing} onClick={() => navigate(roomCode ? `/options?room=${roomCode}` : '/Home')}><BackIcon /> Back</button>
+                        <button className="wb-menu-item" disabled={syncing} onClick={() => navigate('/Home')}><BackIcon /> My rooms</button>
                         <button className="wb-menu-item" onClick={() => { resetView(); setMenuOpen(false); }}><FitIcon /> Reset view</button>
                         {confirmClear ? (
                             <div className="wb-menu-confirm">
@@ -584,7 +729,7 @@ export function PlaygroundPage() {
             </div>
 
             {/* top-center: tools */}
-            <div className="wb-island wb-toolbar" role="toolbar" aria-label="Tools">
+            {!placing && <div className="wb-island wb-toolbar" role="toolbar" aria-label="Tools">
                 {TOOLS.map((t, i) => (
                     <button
                         key={t.tool}
@@ -592,13 +737,27 @@ export function PlaygroundPage() {
                         title={`${t.label} — ${t.key} or ${i + 1}`}
                         aria-label={t.label}
                         aria-pressed={tool === t.tool}
-                        onClick={() => setTool(t.tool)}
+                        onClick={() => { setTool(t.tool); setStencilsOpen(false); }}
                     >
                         {t.icon}
                         <span className="wb-tool-key">{i + 1}</span>
                     </button>
                 ))}
-            </div>
+                <span className="wb-tool-divider" />
+                <button
+                    className={`wb-tool ${stencilsOpen ? 'active' : ''}`}
+                    title="My stencils — S or 9"
+                    aria-label="My stencils"
+                    aria-expanded={stencilsOpen}
+                    onClick={() => setStencilsOpen((o) => !o)}
+                >
+                    <StencilIcon />
+                    <span className="wb-tool-key">9</span>
+                </button>
+            </div>}
+            {stencilsOpen && !placing && session && (
+                <StencilPanel token={session.access_token} onChoose={chooseSaved} onCreate={() => navigate(`/stencil?room=${requestedRoom}`)} />
+            )}
 
             {/* top-right: room status */}
             <div className="wb-island wb-status" title={connected ? 'Connected' : 'Reconnecting'}>
@@ -654,8 +813,8 @@ export function PlaygroundPage() {
                     <button className="wb-icon-btn" title="Zoom in — Ctrl +" aria-label="Zoom in" onClick={() => zoomFromCenter(1.2)}><PlusIcon /></button>
                 </div>
                 <div className="wb-island wb-group">
-                    <button className="wb-icon-btn" title="Undo — Ctrl Z" aria-label="Undo" disabled={!canUndoRedo.undo} onClick={undo}><UndoIcon /></button>
-                    <button className="wb-icon-btn" title="Redo — Ctrl Shift Z" aria-label="Redo" disabled={!canUndoRedo.redo} onClick={redo}><RedoIcon /></button>
+                    <button className="wb-icon-btn" title="Undo — Ctrl Z" aria-label="Undo" disabled={!canUndoRedo.undo || placing !== null} onClick={undo}><UndoIcon /></button>
+                    <button className="wb-icon-btn" title="Redo — Ctrl Shift Z" aria-label="Redo" disabled={!canUndoRedo.redo || placing !== null} onClick={redo}><RedoIcon /></button>
                 </div>
             </div>
         </div>

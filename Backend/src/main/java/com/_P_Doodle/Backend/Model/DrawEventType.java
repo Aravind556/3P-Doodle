@@ -5,5 +5,7 @@ public enum DrawEventType {
     MOVE,
     END,
     CLEAR,
-    UNDO
+    UNDO,
+    /** A batch of finished strokes belonging to one stencil. */
+    STROKES
 }

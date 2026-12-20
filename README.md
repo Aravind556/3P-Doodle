@@ -79,6 +79,10 @@ flowchart LR
 | `POST` | `/room/join` | Join an existing room using a 6-character code | Bearer JWT |
 | `GET` | `/room/status` | Fetch current room status and partner information | Bearer JWT |
 | `POST` | `/room/leave` | Leave active room and notify paired partner | Bearer JWT |
+| `GET` | `/stencils` | List the user's saved stencils (previews only) | Bearer JWT |
+| `GET` | `/stencils/{id}` | Load the lines of a saved stencil | Bearer JWT |
+| `POST` | `/stencils` | Save a stencil | Bearer JWT |
+| `DELETE` | `/stencils/{id}` | Delete a saved stencil | Bearer JWT |
 | `GET` | `/whiteboard/state?roomCode={code}` | Fetch authoritative canvas state snapshot from database | Bearer JWT |
 
 ### WebSocket (STOMP) Destinations
@@ -187,6 +191,8 @@ flowchart LR
    VITE_SUPABASE_URL=https://<your-supabase-project-ref>.supabase.co
    VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
    VITE_API_URL=http://localhost:8080
+   # Sketch-Engine endpoint for stencils (its ALLOWED_ORIGINS must include this site)
+   VITE_SKETCH_API_URL=http://localhost:8000/sketch
    ```
 
 3. In your Supabase Dashboard under Authentication -> URL Configuration:

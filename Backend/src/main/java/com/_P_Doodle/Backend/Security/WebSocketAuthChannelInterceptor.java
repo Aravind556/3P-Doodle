@@ -1,5 +1,8 @@
 package com._P_Doodle.Backend.Security;
 
+import com._P_Doodle.Backend.Security.RateLimit.RateLimitRules;
+import com._P_Doodle.Backend.Security.RateLimit.RateLimitService;
+
 import com._P_Doodle.Backend.Api.ErrorResponse;
 import com._P_Doodle.Backend.Config.StompErrorHandler;
 import com._P_Doodle.Backend.Service.ClientErrorNotifier;

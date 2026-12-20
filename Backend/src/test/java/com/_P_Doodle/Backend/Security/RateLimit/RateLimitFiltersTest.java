@@ -1,4 +1,4 @@
-package com._P_Doodle.Backend.Security;
+package com._P_Doodle.Backend.Security.RateLimit;
 
 import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.AfterEach;
@@ -137,5 +137,13 @@ class RateLimitFiltersTest {
             // No authentication: the filter must not limit; the authorization step returns 401 later.
             assertEquals(200, run(f, request("POST", "/room/create", PUBLIC_IP)).getStatus());
         }
+    }
+
+    @Test
+    void everyStencilRouteHasAUserRule() {
+        assertEquals(RateLimitRules.STENCIL_READ, UserRateLimitFilter.ruleFor("GET", "/stencils"));
+        assertEquals(RateLimitRules.STENCIL_READ, UserRateLimitFilter.ruleFor("GET", "/stencils/some-id"));
+        assertEquals(RateLimitRules.STENCIL_SAVE, UserRateLimitFilter.ruleFor("POST", "/stencils"));
+        assertEquals(RateLimitRules.STENCIL_DELETE, UserRateLimitFilter.ruleFor("DELETE", "/stencils/some-id"));
     }
 }

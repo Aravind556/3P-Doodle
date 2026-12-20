@@ -326,6 +326,169 @@ class WhiteboardStateServiceTest {
         verify(snapshotRepository, never()).save(any());
     }
 
+    // ---------- stencils (STROKES batches) ----------
+
+    @Test
+    void aStencilIsSavedOnceAfterItsLastBatch() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            whiteboardStateService.applyEvent(stencilBatch("st-1", i * 10, 10, false));
+        }
+        verifyNothingSaved();
+
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 50, 10, true));
+
+        ArgumentCaptor<WhiteboardSnapshot> captor = ArgumentCaptor.forClass(WhiteboardSnapshot.class);
+        verify(snapshotRepository, times(1)).save(captor.capture());
+        List<StrokeSnapshot> saved = objectMapper.readValue(captor.getValue().getSnapshotJson(), new TypeReference<List<StrokeSnapshot>>() {});
+        assertEquals(60, saved.size());
+        assertEquals("st-1:0", saved.get(0).getStrokeId());
+        assertEquals(userId, saved.get(0).getUserId());
+    }
+
+    @Test
+    void strokesFinishedWhileAStencilArrivesAreSavedWithIt() {
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 0, 1, false));
+        whiteboardStateService.applyEvent(drawEvent("END", otherUserId, 1.0, 1.0, "theirs"));
+        verifyNothingSaved();
+
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 1, 1, true));
+        verify(snapshotRepository, times(1)).save(any());
+    }
+
+    @Test
+    void savingWaitsForEveryStencilThatIsStillArriving() {
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 0, 1, false));
+        whiteboardStateService.applyEvent(stencilBatch("st-2", 0, 1, false));
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 1, 1, true));
+        verifyNothingSaved();
+
+        whiteboardStateService.applyEvent(stencilBatch("st-2", 1, 1, true));
+        verify(snapshotRepository, times(1)).save(any());
+    }
+
+    @Test
+    void savingResumesWhenAStencilNeverFinishes() {
+        long[] now = {0};
+        whiteboardStateService.clockMillis = () -> now[0];
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 0, 1, false));
+
+        now[0] = WhiteboardStateService.STENCIL_SAVE_HOLD_MILLIS - 1;
+        whiteboardStateService.applyEvent(drawEvent("END", otherUserId, 1.0, 1.0, "a"));
+        verifyNothingSaved();
+
+        now[0] = WhiteboardStateService.STENCIL_SAVE_HOLD_MILLIS;
+        whiteboardStateService.applyEvent(drawEvent("END", otherUserId, 1.0, 1.0, "b"));
+        verify(snapshotRepository, times(1)).save(any());
+    }
+
+    @Test
+    void closingTheRoomSavesAnUnfinishedStencil() {
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 0, 3, false));
+        verifyNothingSaved();
+
+        assertTrue(whiteboardStateService.closeRoom(roomCode));
+        verify(snapshotRepository, times(1)).save(any());
+    }
+
+    @Test
+    void resendingABatchAddsNothingAndKeepsTheOrder() {
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 0, 2, false));
+        whiteboardStateService.applyEvent(drawEvent("END", userId, 1.0, 1.0, "after"));
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 0, 2, false));
+
+        assertEquals(List.of("st-1:0", "st-1:1", "after"), strokeIds());
+    }
+
+    @Test
+    void undoRemovesTheUsersWholeStencilWithOneSave() {
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 0, 10, false));
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 10, 10, true));
+        whiteboardStateService.applyEvent(stencilBatch("st-12", 0, 1, true)); // similar id, must survive
+        clearInvocations(snapshotRepository);
+
+        DrawEvent notMine = undoStencil("st-1", otherUserId);
+        whiteboardStateService.applyEvent(notMine);
+        assertEquals(21, strokeIds().size());
+        clearInvocations(snapshotRepository);
+
+        whiteboardStateService.applyEvent(undoStencil("st-1", userId));
+        assertEquals(List.of("st-12:0"), strokeIds());
+        verify(snapshotRepository, times(1)).save(any());
+    }
+
+    @Test
+    void undoWhileTheStencilIsStillArrivingEndsTheWait() {
+        whiteboardStateService.applyEvent(stencilBatch("st-1", 0, 1, false));
+        whiteboardStateService.applyEvent(undoStencil("st-1", userId));
+        assertTrue(strokeIds().isEmpty());
+        verify(snapshotRepository, times(1)).save(any());
+    }
+
+    @Test
+    void invalidBatchesAreRejected() {
+        DrawEvent tooManyStrokes = stencilBatch("st-1", 0, WhiteboardStateService.MAX_STROKES_PER_BATCH + 1, false);
+
+        DrawEvent tooManyPoints = stencilBatch("st-1", 0, 2, false);
+        List<StrokePoint> many = new ArrayList<>();
+        for (int i = 0; i < WhiteboardStateService.MAX_POINTS_PER_EVENT; i++) many.add(new StrokePoint(i, i));
+        tooManyPoints.getStrokes().get(0).setPoints(many);
+
+        DrawEvent foreignId = stencilBatch("st-1", 0, 1, false);
+        foreignId.getStrokes().get(0).setStrokeId("someone-elses-stroke");
+
+        DrawEvent noStencilId = stencilBatch("st-1", 0, 1, false);
+        noStencilId.setStencilId(null);
+
+        DrawEvent zeroThickness = stencilBatch("st-1", 0, 1, false);
+        zeroThickness.getStrokes().get(0).setThickness(0);
+
+        DrawEvent empty = stencilBatch("st-1", 0, 0, false);
+
+        for (DrawEvent bad : List.of(tooManyStrokes, tooManyPoints, foreignId, noStencilId, zeroThickness, empty)) {
+            assertThrows(IllegalArgumentException.class, () -> whiteboardStateService.applyEvent(bad));
+        }
+        assertTrue(strokeIds().isEmpty());
+    }
+
+    private void verifyNothingSaved() {
+        verify(snapshotRepository, never()).save(any());
+        verify(snapshotRepository, never()).updateIfNewer(anyString(), anyLong(), anyString(), any());
+    }
+
+    private List<String> strokeIds() {
+        return whiteboardStateService.getState(roomCode, userId).getStrokes().stream().map(StrokeSnapshot::getStrokeId).toList();
+    }
+
+    private DrawEvent undoStencil(String stencilId, String eventUserId) {
+        DrawEvent event = new DrawEvent();
+        event.setRoomCode(roomCode);
+        event.setUserId(eventUserId);
+        event.setEventType("UNDO");
+        event.setStencilId(stencilId);
+        return event;
+    }
+
+    private DrawEvent stencilBatch(String stencilId, int firstStroke, int strokes, boolean last) {
+        List<StrokeSnapshot> list = new ArrayList<>();
+        for (int i = firstStroke; i < firstStroke + strokes; i++) {
+            StrokeSnapshot s = new StrokeSnapshot();
+            s.setStrokeId(stencilId + ":" + i);
+            s.setColor("rgba(0,0,0,0.9)");
+            s.setThickness(2);
+            s.setTool("pen");
+            s.setPoints(new ArrayList<>(List.of(new StrokePoint(i, 0), new StrokePoint(i, 5))));
+            list.add(s);
+        }
+        DrawEvent event = new DrawEvent();
+        event.setRoomCode(roomCode);
+        event.setUserId(userId);
+        event.setEventType("STROKES");
+        event.setStencilId(stencilId);
+        event.setLast(last);
+        event.setStrokes(list);
+        return event;
+    }
+
     private DrawEvent drawEvent(String type, String eventUserId, double x, double y, String strokeId) {
         DrawEvent event = new DrawEvent();
         event.setRoomCode(roomCode);

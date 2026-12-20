@@ -25,7 +25,7 @@ public class SecurityErrorHandlers implements AuthenticationEntryPoint, AccessDe
         write(response, 403, ErrorResponse.of("FORBIDDEN", "You don't have access to this."));
     }
 
-    static void write(HttpServletResponse response, int status, ErrorResponse body) throws IOException {
+    public static void write(HttpServletResponse response, int status, ErrorResponse body) throws IOException {
         response.setStatus(status);
         response.setContentType("application/json");
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());

@@ -1,4 +1,4 @@
-package com._P_Doodle.Backend.Security;
+package com._P_Doodle.Backend.Security.RateLimit;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -70,6 +70,9 @@ public class RateLimitProperties {
         m.put(RateLimitRules.ROOM_STATUS, new Rule(60, 60));
         m.put(RateLimitRules.ROOM_DELETE, new Rule(10, 60));
         m.put(RateLimitRules.WHITEBOARD_STATE, new Rule(30, 60));
+        m.put(RateLimitRules.STENCIL_READ, new Rule(60, 60));
+        m.put(RateLimitRules.STENCIL_SAVE, new Rule(10, 60));
+        m.put(RateLimitRules.STENCIL_DELETE, new Rule(30, 60));
         m.put(RateLimitRules.STOMP_CONNECT, new Rule(30, 60));
         m.put(RateLimitRules.STOMP_SUBSCRIBE, new Rule(120, 60));
         m.put(RateLimitRules.DRAW, new Rule(200, 1));

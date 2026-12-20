@@ -1,0 +1,140 @@
+.stencil-page {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px;
+    background: var(--color-bone);
+    color: var(--color-dark);
+}
+
+.stencil-header {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+}
+
+.stencil-header h1 {
+    flex: 1;
+    margin: 0;
+    color: var(--color-maroon);
+    font-size: clamp(20px, 3vw, 30px);
+}
+
+.stencil-status { margin: 0; text-align: center; }
+
+.stencil-link {
+    border: none;
+    background: none;
+    color: var(--color-maroon);
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+/* The stage takes the height that is left; photo and drawing shrink to fit inside it. */
+.stencil-stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.stencil-drop {
+    width: min(480px, 100%);
+    height: min(300px, 100%);
+    display: grid;
+    place-items: center;
+    border: 2px dashed var(--color-maroon);
+    border-radius: 16px;
+    color: var(--color-maroon);
+    font-size: 20px;
+    cursor: pointer;
+}
+
+.stencil-page input[type='file'] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+}
+
+.stencil-photo-box {
+    position: relative;
+    display: flex;
+    max-width: 100%;
+    max-height: 100%;
+    min-height: 0;
+    cursor: progress;
+    touch-action: manipulation;
+}
+
+.stencil-photo-box.is-ready { cursor: crosshair; }
+
+.stencil-photo-box canvas {
+    display: block;
+    max-width: 100%;
+    max-height: calc(100vh - 190px);
+    border-radius: 8px;
+}
+
+.stencil-point {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    margin: -7px 0 0 -7px;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+    pointer-events: none;
+}
+
+.stencil-point.keep { background: #2f9e44; }
+.stencil-point.remove { background: #d0312d; }
+
+.stencil-result {
+    max-width: 100%;
+    max-height: calc(100vh - 190px);
+    border-radius: 8px;
+    background: #fff;
+}
+
+.stencil-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+}
+
+.stencil-modes { display: flex; gap: 4px; }
+.stencil-detail { display: flex; align-items: center; gap: 8px; }
+
+.stencil-button {
+    padding: 9px 16px;
+    border: 1px solid var(--color-maroon);
+    border-radius: 8px;
+    background: transparent;
+    color: var(--color-maroon);
+    font: inherit;
+    cursor: pointer;
+}
+
+.stencil-button:hover:not(:disabled) { background: rgba(114, 47, 55, 0.08); }
+.stencil-button:disabled { opacity: 0.45; cursor: default; }
+
+.stencil-button.primary,
+.stencil-button[aria-pressed='true'] {
+    background: var(--color-maroon);
+    color: var(--color-bone);
+}
+
+.stencil-button.primary:hover:not(:disabled),
+.stencil-button[aria-pressed='true']:hover:not(:disabled) { background: #8a3a43; }
+
+.stencil-page :is(button, a):focus-visible,
+.stencil-page label:focus-within {
+    outline: 2px solid var(--color-maroon);
+    outline-offset: 2px;
+}

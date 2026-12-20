@@ -1,0 +1,78 @@
+.stencil-panel {
+    position: absolute;
+    top: 72px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 3;
+    width: 400px;
+    max-width: calc(100vw - 32px);
+    max-height: min(460px, calc(100vh - 160px));
+    overflow-y: auto;
+    padding: 14px;
+}
+
+.stencil-panel header { display: flex; align-items: center; gap: 10px; }
+.stencil-panel h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.stencil-panel header span { color: var(--wb-muted); font-variant-numeric: tabular-nums; }
+.stencil-panel header .wb-btn { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+.stencil-panel p { margin: 14px 0 4px; color: var(--wb-muted); }
+
+.stencil-panel ul {
+    list-style: none;
+    margin: 14px 0 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+    gap: 10px;
+}
+
+.stencil-panel li { position: relative; }
+
+.wb-root .stencil-card {
+    width: 100%;
+    aspect-ratio: 1;
+    padding: 8px;
+    border: 1px solid var(--wb-border);
+    border-radius: 8px;
+    background: var(--wb-bg);
+    cursor: pointer;
+}
+
+.wb-root .stencil-card:hover:not(:disabled) { border-color: var(--wb-accent); background: var(--wb-accent-soft); }
+.stencil-card:disabled { opacity: 0.6; cursor: default; }
+.stencil-card img { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+.wb-root .stencil-card-delete {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    border: none;
+    border-radius: 6px;
+    background: var(--wb-island);
+    color: var(--wb-muted);
+    cursor: pointer;
+}
+
+.wb-root .stencil-card-delete:hover:not(:disabled) { background: var(--wb-hover); color: var(--wb-danger); }
+
+.stencil-card-confirm {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.9);
+}
+
+.wb-tool-divider { width: 1px; margin: 6px 4px; background: rgba(0, 0, 0, 0.12); flex: none; }
+
+@media (max-width: 640px) {
+    .stencil-panel { top: 64px; max-height: calc(100vh - 210px); }
+}

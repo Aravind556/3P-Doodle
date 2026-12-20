@@ -34,3 +34,6 @@ export const TrashIcon = () => (
 );
 export const BackIcon = () => (<Svg><path d="M10 6l-6 6 6 6" /><path d="M4 12h16" /></Svg>);
 export const FitIcon = () => (<Svg><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" /></Svg>);
+export const StencilIcon = () => (
+    <Svg><rect x="3.5" y="3.5" width="17" height="17" rx="2.5" /><path d="M12 16.5s-4.2-2.4-4.2-5.1a2.2 2.2 0 0 1 4.2-.9 2.2 2.2 0 0 1 4.2.9c0 2.7-4.2 5.1-4.2 5.1z" /></Svg>
+);

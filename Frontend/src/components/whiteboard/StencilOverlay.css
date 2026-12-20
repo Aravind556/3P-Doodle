@@ -1,0 +1,88 @@
+.stencil-box {
+    position: absolute;
+    left: 0;
+    top: 0;
+    will-change: transform;
+    z-index: 1;
+    outline: 1.5px dashed var(--wb-accent);
+    cursor: move;
+    touch-action: none;
+}
+
+/* Moved and scaled by the browser's compositor, without painting the lines again. */
+.stencil-art {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform-origin: 0 0;
+    will-change: transform;
+    pointer-events: none;
+}
+
+.stencil-art > * {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+}
+
+.stencil-art > img { opacity: 0.35; }
+
+.stencil-handle {
+    position: absolute;
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    touch-action: none;
+}
+
+.stencil-handle::after {
+    content: '';
+    width: 12px;
+    height: 12px;
+    border: 2px solid var(--wb-accent);
+    border-radius: 3px;
+    background: var(--wb-island);
+}
+
+.stencil-handle-nw { left: -14px; top: -14px; cursor: nwse-resize; }
+.stencil-handle-ne { right: -14px; top: -14px; cursor: nesw-resize; }
+.stencil-handle-sw { left: -14px; bottom: -14px; cursor: nesw-resize; }
+.stencil-handle-se { right: -14px; bottom: -14px; cursor: nwse-resize; }
+
+.stencil-bar {
+    position: absolute;
+    left: 50%;
+    bottom: 16px;
+    transform: translateX(-50%);
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 10px 8px 14px;
+    white-space: nowrap;
+}
+
+.stencil-hint { color: var(--wb-muted); }
+.stencil-size { min-width: 84px; text-align: right; font-variant-numeric: tabular-nums; }
+.stencil-toggle { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+
+.wb-root .stencil-place { background: var(--wb-accent); color: #fff; }
+.stencil-place:disabled { opacity: 0.6; cursor: default; }
+
+.stencil-sync {
+    position: absolute;
+    top: 64px;
+    right: 16px;
+    z-index: 2;
+    padding: 8px 14px;
+    color: var(--wb-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 640px) {
+    .stencil-hint { display: none; }
+    .stencil-bar { max-width: calc(100vw - 32px); gap: 8px; }
+}

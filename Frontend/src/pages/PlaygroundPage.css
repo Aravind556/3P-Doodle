@@ -284,3 +284,5 @@
 
     .wb-status { padding: 0 10px; font-size: 12px; }
 }
+
+.wb-menu-item:disabled { opacity: 0.4; cursor: default; }

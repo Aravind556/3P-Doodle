@@ -9,6 +9,7 @@ const LandingPage = lazy(() => import('./pages/LandingPage').then(module => ({ d
 const AuthSuccess = lazy(() => import('./pages/AuthSuccess').then(module => ({ default: module.AuthSuccess })));
 const OptionScreen = lazy(() => import('./pages/OptionScreen').then(module => ({ default: module.OptionScreen })));
 const PlaygroundPage = lazy(() => import('./pages/PlaygroundPage').then(module => ({ default: module.PlaygroundPage })));
+const StencilPage = lazy(() => import('./pages/StencilPage').then(module => ({ default: module.StencilPage })));
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   const { user, loading } = useAuth();
@@ -46,6 +47,14 @@ function App() {
               element={
                 <ProtectedRoute>
                   <PlaygroundPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/stencil"
+              element={
+                <ProtectedRoute>
+                  <StencilPage />
                 </ProtectedRoute>
               }
             />

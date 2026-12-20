@@ -59,6 +59,8 @@ app:
   rooms:
     max-saved: ${ROOMS_MAX_SAVED:5}                       # rooms a user can keep (created + joined)
     close-grace-seconds: ${ROOM_CLOSE_GRACE_SECONDS:30}   # wait after the last viewer leaves before saving + freeing the board
+  stencils:
+    max-saved: ${STENCILS_MAX_SAVED:30}                   # line drawings a user can keep
   ratelimit:
     enabled: ${RATE_LIMIT_ENABLED:true}
     # Skip per-IP rules for loopback/private-network clients (dev, health checks, proxies whose
@@ -77,6 +79,9 @@ app:
       room-status:      { limit: 60,  period-seconds: 60 }
       room-delete:      { limit: 10,  period-seconds: 60 }
       whiteboard-state: { limit: 30,  period-seconds: 60 }
+      stencil-read:     { limit: 60,  period-seconds: 60 }
+      stencil-save:     { limit: 10,  period-seconds: 60 }
+      stencil-delete:   { limit: 30,  period-seconds: 60 }
       stomp-connect:    { limit: 30,  period-seconds: 60 }
       stomp-subscribe:  { limit: 120, period-seconds: 60 }
       draw:             { limit: 200, period-seconds: 1 }    # draw events per user per second

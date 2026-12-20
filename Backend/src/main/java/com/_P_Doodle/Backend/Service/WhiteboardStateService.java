@@ -22,8 +22,11 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -32,6 +35,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 
 @Service
 public class WhiteboardStateService {
@@ -47,6 +52,12 @@ public class WhiteboardStateService {
     static final int MAX_THICKNESS = 1000;
     static final int MAX_POINTS_PER_EVENT = 1000;
     static final int MAX_POINTS_PER_STROKE = 50_000;
+    static final int MAX_STROKES_PER_BATCH = 100;
+    private static final Pattern STENCIL_ID = Pattern.compile("[A-Za-z0-9-]{1,40}");
+
+    // While a stencil is arriving in batches nothing is saved; the board is saved once, after its
+    // last batch. If that batch never comes, saving resumes this long after the latest one.
+    static final long STENCIL_SAVE_HOLD_MILLIS = 10_000;
 
     private final RoomMembershipCache membershipCache;
     private final RoomRepository roomRepository;
@@ -54,6 +65,9 @@ public class WhiteboardStateService {
     private final ObjectMapper objectMapper;
     private final Executor persistExecutor;
     private final ExecutorService ownedExecutor;
+
+    // Visible for tests.
+    LongSupplier clockMillis = () -> System.nanoTime() / 1_000_000;
 
     private final Map<String, RoomWhiteboardState> roomStates = new ConcurrentHashMap<>();
 
@@ -207,7 +221,8 @@ public class WhiteboardStateService {
                 case MOVE  -> applyMove(state, event);
                 case END   -> applyEnd(state, event);
                 case CLEAR -> applyClear(state);
-                case UNDO  -> applyUndo(state, event.getUserId(), event.getStrokeId());
+                case UNDO  -> applyUndo(state, event);
+                case STROKES -> applyStrokes(state, event);
                 default    -> throw new IllegalArgumentException("Unsupported event type: " + event.getEventType());
             }
 
@@ -219,8 +234,13 @@ public class WhiteboardStateService {
             // the publish (RabbitMQ) or DB write run on a background writer, so a
             // slow broker/database never stalls other draw events in the room. A
             // failure is logged by the writer and never blocks the live broadcast.
-            if (type == DrawEventType.END || type == DrawEventType.CLEAR || type == DrawEventType.UNDO) {
-                List<StrokeSnapshot> allStrokes = new ArrayList<>(copyStrokes(state.committedStrokes));
+            // Batches of a stencil (and anything else drawn meanwhile) wait for its last batch.
+            boolean durable = type == DrawEventType.END || type == DrawEventType.CLEAR
+                    || type == DrawEventType.UNDO || type == DrawEventType.STROKES;
+            if (durable && !state.isStencilArriving(clockMillis.getAsLong())) {
+                // Committed strokes are never modified, so sharing them is safe and only the list is
+                // copied; active strokes are still growing and need a deep copy.
+                List<StrokeSnapshot> allStrokes = new ArrayList<>(state.committedStrokes);
                 allStrokes.addAll(copyStrokes(new ArrayList<>(state.activeStrokes.values())));
                 schedulePersist(event.getRoomCode(), new PendingSnapshot(allStrokes, version));
             }
@@ -286,8 +306,61 @@ public class WhiteboardStateService {
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Unsupported event type: " + event.getEventType());
         }
+        if (event.getStencilId() != null && !STENCIL_ID.matcher(event.getStencilId()).matches()) {
+            throw new IllegalArgumentException("stencilId is invalid");
+        }
+        if (DrawEventType.STROKES.name().equalsIgnoreCase(event.getEventType())) {
+            validateStrokeBatch(event);
+        }
         if (!userBelongsToRoom(event.getRoomCode(), event.getUserId())) {
             throw new IllegalArgumentException("User is not part of this room");
+        }
+    }
+
+    private void validateStrokeBatch(DrawEvent event) {
+        List<StrokeSnapshot> strokes = event.getStrokes();
+        if (event.getStencilId() == null) {
+            throw new IllegalArgumentException("stencilId is required");
+        }
+        if (strokes == null || strokes.isEmpty() || strokes.size() > MAX_STROKES_PER_BATCH) {
+            throw new IllegalArgumentException("a batch needs 1 to " + MAX_STROKES_PER_BATCH + " strokes");
+        }
+        int points = 0;
+        for (StrokeSnapshot s : strokes) {
+            if (s == null || s.getStrokeId() == null || s.getStrokeId().length() > MAX_STROKE_ID_LENGTH
+                    || !s.getStrokeId().startsWith(event.getStencilId() + ":")
+                    || s.getColor() == null || s.getColor().isBlank() || s.getColor().length() > MAX_COLOR_LENGTH
+                    || s.getTool() == null || s.getTool().isBlank() || s.getTool().length() > MAX_TOOL_LENGTH
+                    || s.getThickness() == null || s.getThickness() < 1 || s.getThickness() > MAX_THICKNESS
+                    || s.getPoints() == null || s.getPoints().isEmpty() || s.getPoints().contains(null)) {
+                throw new IllegalArgumentException("invalid stroke in batch");
+            }
+            points += s.getPoints().size();
+        }
+        if (points > MAX_POINTS_PER_EVENT) {
+            throw new IllegalArgumentException("too many points in batch");
+        }
+    }
+
+    /**
+     * Adds a batch of finished strokes. A stroke that is already on the board is left where it is, so
+     * a client can safely resend a batch whose acknowledgement (the broadcast) it did not see.
+     */
+    private void applyStrokes(RoomWhiteboardState state, DrawEvent event) {
+        Set<String> present = new HashSet<>();
+        for (StrokeSnapshot s : state.committedStrokes) {
+            present.add(s.getStrokeId());
+        }
+        for (StrokeSnapshot s : event.getStrokes()) {
+            s.setUserId(event.getUserId());
+            if (present.add(s.getStrokeId())) {
+                state.committedStrokes.add(cloneStroke(s));
+            }
+        }
+        if (Boolean.TRUE.equals(event.getLast())) {
+            state.arrivingStencils.remove(event.getStencilId());
+        } else {
+            state.arrivingStencils.put(event.getStencilId(), clockMillis.getAsLong() + STENCIL_SAVE_HOLD_MILLIS);
         }
     }
 
@@ -339,9 +412,18 @@ public class WhiteboardStateService {
     private void applyClear(RoomWhiteboardState state) {
         state.activeStrokes.clear();
         state.committedStrokes.clear();
+        state.arrivingStencils.clear();
     }
 
-    private void applyUndo(RoomWhiteboardState state, String userId, String strokeId) {
+    private void applyUndo(RoomWhiteboardState state, DrawEvent event) {
+        String userId = event.getUserId();
+        String strokeId = event.getStrokeId();
+        if (event.getStencilId() != null) {
+            String prefix = event.getStencilId() + ":";
+            state.committedStrokes.removeIf(s -> s.getStrokeId().startsWith(prefix) && userId.equals(s.getUserId()));
+            state.arrivingStencils.remove(event.getStencilId());
+            return;
+        }
         if (strokeId != null && !strokeId.isBlank()) {
             state.committedStrokes.removeIf(s -> strokeId.equals(s.getStrokeId()) && userId.equals(s.getUserId()));
             state.activeStrokes.remove(strokeId);
@@ -517,5 +599,12 @@ public class WhiteboardStateService {
         private long loadedVersion;
         /** Set (under the lock) when the room is closed or discarded; holders must reload. */
         private boolean closed;
+        /** Stencils still being sent -> when to stop waiting for their last batch. Guarded by the lock. */
+        private final Map<String, Long> arrivingStencils = new HashMap<>();
+
+        private boolean isStencilArriving(long nowMillis) {
+            arrivingStencils.values().removeIf(until -> until <= nowMillis);
+            return !arrivingStencils.isEmpty();
+        }
     }
 }

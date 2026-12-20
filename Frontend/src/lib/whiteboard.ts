@@ -1,4 +1,4 @@
-export type DrawEventType = 'START' | 'MOVE' | 'END' | 'CLEAR' | 'UNDO' | 'SNAPSHOT';
+export type DrawEventType = 'START' | 'MOVE' | 'END' | 'CLEAR' | 'UNDO' | 'SNAPSHOT' | 'STROKES';
 
 /** Tools that produce strokes sent to the server (stored as the stroke's `tool` string). */
 export type DrawTool = 'pen' | 'eraser' | 'rectangle' | 'diamond' | 'ellipse' | 'arrow' | 'line';
@@ -38,7 +38,12 @@ export interface DrawEvent {
     color?: string;
     thickness?: number;
     tool?: DrawTool;
+    /** STROKES only: a batch of finished strokes of one stencil. */
     strokes?: StrokeSnapshot[];
+    /** STROKES: the stencil the batch belongs to. UNDO: remove this whole stencil. */
+    stencilId?: string;
+    /** STROKES: true on the stencil's final batch, which makes the server save the board. */
+    last?: boolean;
     version?: number;
 }
 
@@ -50,3 +55,5 @@ export interface WhiteboardStateResponse {
 
 /** Server cap on points per event (WhiteboardStateService.MAX_POINTS_PER_EVENT). */
 export const MAX_POINTS_PER_EVENT = 1000;
+/** Server cap on strokes per STROKES event (WhiteboardStateService.MAX_STROKES_PER_BATCH). */
+export const MAX_STROKES_PER_BATCH = 100;

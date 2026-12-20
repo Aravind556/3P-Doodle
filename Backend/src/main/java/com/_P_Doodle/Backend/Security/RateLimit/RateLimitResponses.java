@@ -1,6 +1,7 @@
-package com._P_Doodle.Backend.Security;
+package com._P_Doodle.Backend.Security.RateLimit;
 
 import com._P_Doodle.Backend.Api.ErrorResponse;
+import com._P_Doodle.Backend.Security.SecurityErrorHandlers;
 import jakarta.servlet.http.HttpServletResponse;
 
 import java.io.IOException;

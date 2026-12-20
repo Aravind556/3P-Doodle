@@ -251,7 +251,8 @@ export function OptionScreen() {
                 </motion.p>
                 <motion.button
                     className="lets-doodle-btn"
-                    onClick={() => navigate('/stencil')}
+                    onClick={() => roomCode && navigate(`/stencil?room=${roomCode}`)}
+                    disabled={!roomCode}
                     initial={{ opacity: 0, y: 20 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.8, delay: 0.3 }}

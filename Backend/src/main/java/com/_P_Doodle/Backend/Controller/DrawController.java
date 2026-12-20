@@ -1,6 +1,7 @@
 package com._P_Doodle.Backend.Controller;
 
 import com._P_Doodle.Backend.Model.DrawEvent;
+import com._P_Doodle.Backend.Model.DrawEventType;
 import com._P_Doodle.Backend.Api.ApiException;
 import com._P_Doodle.Backend.Service.ClientErrorNotifier;
 import com._P_Doodle.Backend.Service.RoomPresenceTracker;
@@ -41,9 +42,12 @@ public class DrawController {
         }
 
         drawEvent.setUserId(principal.getName());
-        // Clients have no reason to send a stroke snapshot list, and the event is broadcast to the
-        // whole room, so drop it instead of letting one client amplify a large payload to everyone.
-        drawEvent.setStrokes(null);
+        // Only a stencil batch carries a stroke list (its size is checked in applyEvent). The event is
+        // broadcast to the whole room, so for every other type drop the list instead of letting one
+        // client amplify a large payload to everyone.
+        if (!DrawEventType.STROKES.name().equalsIgnoreCase(drawEvent.getEventType())) {
+            drawEvent.setStrokes(null);
+        }
         // Hot path (one call per batched pointer move): keep it at DEBUG.
         if (log.isDebugEnabled()) {
             log.debug("handleDrawEvent: received {} for room {} from user {}",
